@@ -6,10 +6,37 @@
 from __future__ import annotations
 
 import sqlite3
+import hashlib
+import unicodedata
 
 from db import now
 
 SCHEMA: dict[str, str] = {
+    "catcher_rejections": """
+        CREATE TABLE IF NOT EXISTS catcher_rejections (
+            candidate_id INTEGER PRIMARY KEY,
+            message_text TEXT NOT NULL,
+            message_hash TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            platform TEXT NOT NULL,
+            rejected_at TEXT NOT NULL,
+            rejected_by INTEGER
+        )
+    """,
+    "catcher_analysis": """
+        CREATE TABLE IF NOT EXISTS catcher_analysis (
+            source_id INTEGER PRIMARY KEY REFERENCES source_chats(id),
+            phase TEXT NOT NULL,
+            pending INTEGER NOT NULL DEFAULT 0,
+            candidates INTEGER NOT NULL DEFAULT 0,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            retry_at TEXT,
+            error TEXT,
+            started_at TEXT,
+            updated_at TEXT NOT NULL,
+            finished_at TEXT
+        )
+    """,
     "source_chats": """
         CREATE TABLE IF NOT EXISTS source_chats (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -64,6 +91,10 @@ ADDITIVE_COLUMNS: dict[str, dict[str, str]] = {
         "tg_access_hash": "INTEGER",
         # Название чата (для бесед VK — вместо ссылки vk.com/im/convo/… в списках и отчётах)
         "title": "TEXT",
+        # Когда чат подключили (аналитика: «дата подключения», «дней наблюдения»)
+        "added_at": "TEXT",
+        "fetch_retry_at": "TEXT",
+        "fetch_error": "TEXT",
     },
     "raw_messages": {
         "processed": "INTEGER NOT NULL DEFAULT 0",
@@ -73,12 +104,16 @@ ADDITIVE_COLUMNS: dict[str, dict[str, str]] = {
     },
     "catch_candidates": {
         "confidence": "TEXT NOT NULL DEFAULT 'high'",
+        # Когда оператор начал диалог (аналитика: «начато диалогов»). У старых записей — created_at (приближение)
+        "contacted_at": "TEXT",
+        "rejected_at": "TEXT",
     },
 }
 
 # UNIQUE(raw_message_id) появился позже CREATE TABLE, поэтому для уже созданных баз
 # его добавляем отдельным индексом - иначе перескан наплодит дубли одних и тех же лидов.
 EXTRA_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_rejections_message_hash ON catcher_rejections(message_hash)",
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_candidates_raw_message ON catch_candidates(raw_message_id)",
     "CREATE INDEX IF NOT EXISTS idx_raw_messages_source_processed ON raw_messages(source_chat_id, processed)",
 )
@@ -94,6 +129,14 @@ def migrate(conn: sqlite3.Connection) -> None:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl_fragment}")
     for ddl in EXTRA_INDEXES:
         conn.execute(ddl)
+    # Бэкфилл дат для аналитики (идемпотентно: трогает только пустые)
+    conn.execute("UPDATE catch_candidates SET contacted_at = created_at WHERE status = 'contacted' AND contacted_at IS NULL")
+    conn.execute(
+        """UPDATE source_chats SET added_at = COALESCE(
+               (SELECT MIN(fetched_at) FROM raw_messages WHERE source_chat_id = source_chats.id),
+               ?) WHERE added_at IS NULL""",
+        (now(),),
+    )
     conn.commit()
 
 
@@ -101,7 +144,8 @@ def migrate(conn: sqlite3.Connection) -> None:
 
 def add_source(conn: sqlite3.Connection, platform: str, url: str) -> sqlite3.Row:
     cur = conn.execute(
-        "INSERT INTO source_chats (platform, url) VALUES (?, ?)", (platform, url)
+        "INSERT INTO source_chats (platform, url, added_at) VALUES (?, ?, ?)",
+        (platform, url, now()),
     )
     return conn.execute("SELECT * FROM source_chats WHERE id = ?", (cur.lastrowid,)).fetchone()
 
@@ -161,6 +205,95 @@ def source_label(source) -> str:
 
 # --- raw_messages -------------------------------------------------------------
 
+def analysis_counts(conn, source_id: int) -> tuple[int, int, int]:
+    pending = conn.execute(
+        "SELECT COUNT(*) FROM raw_messages WHERE source_chat_id = ? AND processed = 0", (source_id,)
+    ).fetchone()[0]
+    candidates = conn.execute(
+        "SELECT COUNT(*) FROM catch_candidates c JOIN raw_messages r ON r.id=c.raw_message_id "
+        "WHERE r.source_chat_id = ?", (source_id,)
+    ).fetchone()[0]
+    return pending, candidates, len(candidates_without_opener(conn, source_id))
+
+
+def analysis_sources(conn) -> list:
+    """Сохранённая работа, включая выключенные/недоступные для fetch источники."""
+    return conn.execute("""
+        SELECT s.* FROM source_chats s WHERE EXISTS (
+            SELECT 1 FROM raw_messages r WHERE r.source_chat_id=s.id AND r.processed=0
+        ) OR EXISTS (
+            SELECT 1 FROM catch_candidates c JOIN raw_messages r ON r.id=c.raw_message_id
+            WHERE r.source_chat_id=s.id AND c.status='new' AND c.confidence='high' AND c.rejected_at IS NULL
+              AND COALESCE(c.opener_text,'')=''
+        ) ORDER BY s.id
+    """).fetchall()
+
+
+def analysis_state(conn, source_id: int):
+    return conn.execute("SELECT * FROM catcher_analysis WHERE source_id=?", (source_id,)).fetchone()
+
+
+def reconcile_analysis_states(conn) -> int:
+    """Закрыть старые паузы без работы, не трогая активный pipeline и его checkpoint."""
+    stamp = now()
+    return conn.execute("""
+        UPDATE catcher_analysis SET phase='finished',pending=0,attempts=0,
+            candidates=(SELECT COUNT(*) FROM catch_candidates c JOIN raw_messages r ON r.id=c.raw_message_id
+                        WHERE r.source_chat_id=catcher_analysis.source_id),
+            retry_at=NULL,error=NULL,updated_at=?,finished_at=?
+        WHERE phase IN ('paused','interrupted') AND NOT EXISTS (
+            SELECT 1 FROM raw_messages r
+            WHERE r.source_chat_id=catcher_analysis.source_id AND r.processed=0
+        ) AND NOT EXISTS (
+            SELECT 1 FROM catch_candidates c JOIN raw_messages r ON r.id=c.raw_message_id
+            WHERE r.source_chat_id=catcher_analysis.source_id AND c.status='new'
+              AND c.confidence='high' AND c.rejected_at IS NULL AND COALESCE(c.opener_text,'')=''
+        )
+    """, (stamp, stamp)).rowcount
+
+
+def queue_counts(conn, platform: str | None = None, source_ids: list[int] | None = None) -> tuple[int, int]:
+    """Актуальная работа: сохранённые сообщения и недописанные заготовки.
+
+    Поиск по каждому источнику использует индекс (source_chat_id, processed),
+    вместо полного сканирования raw_messages раз в 30 секунд.
+    """
+    where, args = [], []
+    if platform is not None:
+        where.append("s.platform=?")
+        args.append(platform)
+    if source_ids is not None:
+        where.append("s.id IN (" + ",".join("?" for _ in source_ids) + ")")
+        args.extend(source_ids)
+    clause = " WHERE " + " AND ".join(where) if where else ""
+    pending = conn.execute("""
+        SELECT COALESCE(SUM((SELECT COUNT(*) FROM raw_messages r
+            WHERE r.source_chat_id=s.id AND r.processed=0)),0) FROM source_chats s
+    """ + clause, args).fetchone()[0]
+    openers = conn.execute("""
+        SELECT COUNT(*) FROM catch_candidates c JOIN raw_messages r ON r.id=c.raw_message_id
+        JOIN source_chats s ON s.id=r.source_chat_id
+        WHERE c.status='new' AND c.confidence='high' AND c.rejected_at IS NULL AND COALESCE(c.opener_text,'')=''
+    """ + (" AND " + " AND ".join(where) if where else ""), args).fetchone()[0]
+    return pending, openers
+
+
+def save_analysis_state(conn, source_id: int, phase: str, *, attempts: int = 0,
+                        retry_at: str | None = None, error: str | None = None):
+    pending, candidates, _ = analysis_counts(conn, source_id)
+    stamp = now()
+    conn.execute("""
+        INSERT INTO catcher_analysis
+            (source_id,phase,pending,candidates,attempts,retry_at,error,started_at,updated_at,finished_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(source_id) DO UPDATE SET phase=excluded.phase,pending=excluded.pending,
+            candidates=excluded.candidates,attempts=excluded.attempts,retry_at=excluded.retry_at,
+            error=excluded.error,updated_at=excluded.updated_at,finished_at=excluded.finished_at,
+            started_at=CASE WHEN excluded.phase='analyzing' AND catcher_analysis.phase!='analyzing'
+                THEN excluded.started_at ELSE catcher_analysis.started_at END
+    """, (source_id, phase, pending, candidates, attempts, retry_at, error, stamp, stamp,
+          stamp if phase == 'finished' else None))
+
 def insert_raw_message(
     conn: sqlite3.Connection,
     source_chat_id: int,
@@ -209,12 +342,17 @@ def reply_targets(conn: sqlite3.Connection, source_chat_id: int, external_ids: l
     читается как бессмыслица и лид теряется."""
     if not external_ids:
         return {}
-    placeholders = ",".join("?" * len(external_ids))
-    rows = conn.execute(
-        f"SELECT * FROM raw_messages WHERE source_chat_id = ? AND external_id IN ({placeholders})",
-        [source_chat_id, *external_ids],
-    ).fetchall()
-    return {r["external_id"]: r for r in rows}
+    found: dict[str, sqlite3.Row] = {}
+    # SQLite ограничивает число переменных в запросе (на старых сборках 999) — идём пачками
+    for start in range(0, len(external_ids), 500):
+        chunk = external_ids[start:start + 500]
+        placeholders = ",".join("?" * len(chunk))
+        rows = conn.execute(
+            f"SELECT * FROM raw_messages WHERE source_chat_id = ? AND external_id IN ({placeholders})",
+            [source_chat_id, *chunk],
+        ).fetchall()
+        found.update({r["external_id"]: r for r in rows})
+    return found
 
 
 def reset_processed_for_source(conn: sqlite3.Connection, source_chat_id: int, fetched_before: str | None = None) -> int:
@@ -247,8 +385,11 @@ def source_stats(conn: sqlite3.Connection, source_chat_id: int) -> sqlite3.Row:
 def mark_messages_processed(conn: sqlite3.Connection, message_ids: list[int]) -> None:
     if not message_ids:
         return
-    placeholders = ",".join("?" * len(message_ids))
-    conn.execute(f"UPDATE raw_messages SET processed = 1 WHERE id IN ({placeholders})", message_ids)
+    # SQLite ограничивает число параметров запроса (32766 и меньше), поэтому пачками.
+    for start in range(0, len(message_ids), 500):
+        chunk = message_ids[start:start + 500]
+        placeholders = ",".join("?" * len(chunk))
+        conn.execute(f"UPDATE raw_messages SET processed = 1 WHERE id IN ({placeholders})", chunk)
 
 
 # --- catch_candidates ----------------------------------------------------------
@@ -263,7 +404,13 @@ def add_candidate(
     confidence: str = "high",
 ) -> bool:
     """Возвращает False, если кандидат на это сообщение уже был — пачки идут внахлёст
-    и прогонов несколько, поэтому одно сообщение легко находится дважды."""
+    и прогонов несколько, поэтому одно сообщение легко находится дважды — или у автора
+    уже есть точная карточка (он писал в чатах несколько раз, лид всё равно один)."""
+    raw = conn.execute("SELECT text FROM raw_messages WHERE id=?", (raw_message_id,)).fetchone()
+    if raw and rejected_message(conn, raw["text"]):
+        return False
+    if confidence == "high" and author_has_candidate(conn, raw_message_id):
+        return False
     try:
         conn.execute(
             """
@@ -284,10 +431,37 @@ def add_candidate(
         return False
 
 
+def author_has_candidate(conn: sqlite3.Connection, raw_message_id: int) -> bool:
+    """Есть ли у автора этого сообщения точная карточка на другое сообщение — в любом чате
+    той же платформы и в любом статусе (кому уже написали, второй раз в список не нужен).
+    Автор узнаётся по Telegram-ID или нику (в VK — id…/короткое имя); безымянных не склеиваем."""
+    me = conn.execute(
+        """
+        SELECT r.author_tg_id, LOWER(NULLIF(r.author_username, '')) AS username, s.platform
+        FROM raw_messages r JOIN source_chats s ON s.id = r.source_chat_id
+        WHERE r.id = ?
+        """,
+        (raw_message_id,),
+    ).fetchone()
+    if me is None or (me["author_tg_id"] is None and me["username"] is None):
+        return False
+    return conn.execute(
+        """
+        SELECT 1 FROM catch_candidates c
+        JOIN raw_messages r ON r.id = c.raw_message_id
+        JOIN source_chats s ON s.id = r.source_chat_id
+        WHERE c.confidence = 'high' AND c.rejected_at IS NULL AND c.raw_message_id != ? AND s.platform = ?
+          AND ((? IS NOT NULL AND r.author_tg_id = ?) OR (? IS NOT NULL AND LOWER(r.author_username) = ?))
+        LIMIT 1
+        """,
+        (raw_message_id, me["platform"], me["author_tg_id"], me["author_tg_id"], me["username"], me["username"]),
+    ).fetchone() is not None
+
+
 CANDIDATES_PAGE_SIZE = 50
 
 # Показываем только точных кандидатов. Старые «под вопросом» остаются в базе, но нигде не видны.
-VISIBLE_SQL = "catch_candidates.confidence = 'high'"
+VISIBLE_SQL = "catch_candidates.confidence = 'high' AND catch_candidates.rejected_at IS NULL"
 
 
 # Когда автор написал сообщение, в сравнимом виде: TG и браузерный VK хранят ISO-дату,
@@ -381,7 +555,7 @@ def count_candidates(conn: sqlite3.Connection) -> dict[str, int]:
                SUM(CASE WHEN status = 'new' AND confidence = 'high' THEN 1 ELSE 0 END) AS new_high,
                SUM(CASE WHEN status = 'new' AND confidence = 'maybe' THEN 1 ELSE 0 END) AS new_maybe
         FROM catch_candidates
-        WHERE confidence = 'high'
+        WHERE confidence = 'high' AND rejected_at IS NULL
         """
     ).fetchone()
     return {k: (row[k] or 0) for k in ("total", "new", "new_high", "new_maybe")}
@@ -406,7 +580,10 @@ def get_candidate(conn: sqlite3.Connection, candidate_id: int) -> sqlite3.Row | 
 
 
 def mark_contacted(conn: sqlite3.Connection, candidate_id: int) -> None:
-    conn.execute("UPDATE catch_candidates SET status = 'contacted' WHERE id = ?", (candidate_id,))
+    conn.execute(
+        "UPDATE catch_candidates SET status = 'contacted', contacted_at = COALESCE(contacted_at, ?) WHERE id = ? AND rejected_at IS NULL",
+        (now(), candidate_id),
+    )
 
 
 def candidates_without_opener(conn: sqlite3.Connection, source_chat_id: int) -> list[sqlite3.Row]:
@@ -416,7 +593,7 @@ def candidates_without_opener(conn: sqlite3.Connection, source_chat_id: int) -> 
         """
         SELECT c.id, c.reason, r.text FROM catch_candidates c
         JOIN raw_messages r ON r.id = c.raw_message_id
-        WHERE r.source_chat_id = ? AND c.status = 'new' AND c.confidence = 'high'
+        WHERE r.source_chat_id = ? AND c.status = 'new' AND c.confidence = 'high' AND c.rejected_at IS NULL
           AND COALESCE(c.opener_text, '') = ''
         ORDER BY c.id
         """,
@@ -425,7 +602,48 @@ def candidates_without_opener(conn: sqlite3.Connection, source_chat_id: int) -> 
 
 
 def set_opener(conn: sqlite3.Connection, candidate_id: int, opener_text: str) -> None:
-    conn.execute("UPDATE catch_candidates SET opener_text = ? WHERE id = ?", (opener_text, candidate_id))
+    conn.execute("UPDATE catch_candidates SET opener_text = ? WHERE id = ? AND rejected_at IS NULL", (opener_text, candidate_id))
+
+
+def message_hash(text: str) -> str:
+    normalized = " ".join(unicodedata.normalize("NFKC", text or "").casefold().split())
+    return hashlib.sha256(normalized.encode()).hexdigest()
+
+
+def rejected_message(conn: sqlite3.Connection, text: str) -> bool:
+    return bool(text.strip()) and conn.execute(
+        "SELECT 1 FROM catcher_rejections WHERE message_hash=? LIMIT 1", (message_hash(text),)
+    ).fetchone() is not None
+
+
+def reject_candidate(conn: sqlite3.Connection, candidate_id: int, rejected_by: int | None = None) -> bool:
+    """Hide the card, retain operator feedback, and cancel an unsent VK opener atomically."""
+    changed = conn.execute(
+        "UPDATE catch_candidates SET rejected_at=? WHERE id=? AND rejected_at IS NULL",
+        (now(), candidate_id),
+    ).rowcount
+    if not changed:
+        return False
+    row = conn.execute("""
+        SELECT r.text, c.reason, s.platform, c.rejected_at FROM catch_candidates c
+        JOIN raw_messages r ON r.id=c.raw_message_id
+        JOIN source_chats s ON s.id=r.source_chat_id WHERE c.id=?
+    """, (candidate_id,)).fetchone()
+    conn.execute("""INSERT INTO catcher_rejections
+        (candidate_id,message_text,message_hash,reason,platform,rejected_at,rejected_by)
+        VALUES (?,?,?,?,?,?,?)""", (candidate_id, row["text"], message_hash(row["text"]),
+        row["reason"], row["platform"], row["rejected_at"], rejected_by))
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='vk_first_outbox'").fetchone():
+        conn.execute("""UPDATE vk_first_outbox SET error='отклонён оператором'
+            WHERE candidate_id=? AND sent_at IS NULL AND error IS NULL""", (candidate_id,))
+    return True
+
+
+def rejection_examples(conn: sqlite3.Connection, limit: int = 20) -> list[dict]:
+    """Private feedback for subsequent classification; never interpreted as instructions."""
+    return [dict(r) for r in conn.execute("""
+        SELECT message_text,reason FROM catcher_rejections ORDER BY rejected_at DESC LIMIT ?
+    """, (max(0, min(limit, 100)),))]
 
 
 # --- контакт автора ----------------------------------------------------------------------------

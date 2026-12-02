@@ -1,6 +1,8 @@
 import asyncio
+import pytest
+from types import SimpleNamespace
 
-import anthropic
+import codex_cli as c
 
 import alerts
 import llm
@@ -8,50 +10,59 @@ import pipeline
 from config import CONFIG
 
 
-def _api_error():
-    # Ошибка API без настоящего HTTP-ответа: конструктор требует response, нам важен только тип и текст
-    exc = anthropic.BadRequestError.__new__(anthropic.BadRequestError)
-    Exception.__init__(exc, "Error code: 400 - Your credit balance is too low to access the Anthropic API.")
-    return exc
+def test_stalled_operator_send_has_deadline_and_cancels_request(monkeypatch):
+    cancelled = []
+    async def send(*args):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.append(True)
+    monkeypatch.setattr(CONFIG, "operator_chat", "synthetic")
+    monkeypatch.setattr(alerts, "OPERATOR_SEND_TIMEOUT", .02)
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(alerts.send_to_operator_chat(SimpleNamespace(send_message=send), "synthetic"))
+    assert cancelled == [True]
 
 
-class _Boom:
-    class messages:
-        @staticmethod
-        def create(**kw):
-            raise _api_error()
+def test_delivery_worker_retries_without_customer_tasks(monkeypatch):
+    calls = []
+    async def resend():
+        calls.append(True)
+        if len(calls) == 1: raise ConnectionError("synthetic offline")
+        return 1
+    async def sleep(delay):
+        assert delay == alerts.DELIVERY_RETRY_SECONDS
+        if len(calls) == 2: raise asyncio.CancelledError
+    monkeypatch.setattr(alerts, "resend_undelivered", resend)
+    monkeypatch.setattr(alerts.asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(alerts.delivery_worker())
+    assert len(calls) == 2
 
 
-class _BadJson:
-    class messages:
-        @staticmethod
-        def create(**kw):
-            class B:
-                type = "text"
-                text = "не json"
-
-            class R:
-                content = [B()]
-
-            return R()
+def _failed_call(monkeypatch, code, message):
+    def failed(*args, **kwargs):
+        c._error.set(c.CallError(code, message))
+        return None
+    monkeypatch.setattr(c, "call_text", failed)
+    monkeypatch.setattr(c, "call_json", failed)
 
 
-def test_api_failure_is_outage_but_bad_json_is_not(monkeypatch):
-    monkeypatch.setattr(CONFIG, "llm_api_key", "k")
-    monkeypatch.setattr(llm, "_client", _Boom())
+def test_subscription_failure_is_outage_but_bad_json_is_not(monkeypatch):
+    _failed_call(monkeypatch, "subscription_limit", "Лимит подписки; повторите позже")
     touch, failed = alerts.run_llm_step(pipeline.generate_touch, "warm", "интерес", "лид: сколько стоит?")
-    assert failed is True and touch  # шаблон подставлен, но main его не отправит
-    assert "закончились деньги" in llm.describe_last_error()
+    assert failed is True and touch is None
+    assert "Лимит подписки" in llm.describe_last_error()
+    _failed_call(monkeypatch, "invalid_json", "Некорректный JSON")
+    result, failed = alerts.run_llm_step(pipeline.score_message, "лид: вопрос")
+    assert result.source != "llm" and not failed
+    assert llm.thread_call_failed()
 
-    monkeypatch.setattr(llm, "_client", _BadJson())
-    assert llm.call_json("s", "u") is None
-    assert llm.thread_call_failed() is False
 
-
-def test_no_key_is_not_outage(monkeypatch):
-    monkeypatch.setattr(CONFIG, "llm_api_key", "")
-    _, failed = alerts.run_llm_step(pipeline.generate_touch, "warm", "интерес", "лид: привет")
-    assert failed is False and alerts.llm_configured() is False
+def test_missing_binary_stays_configured_without_templates(monkeypatch):
+    _failed_call(monkeypatch, "unavailable", "CLI недоступен")
+    touch, failed = alerts.run_llm_step(pipeline.generate_touch, "warm", "интерес", "лид: привет")
+    assert failed and touch is None and alerts.llm_configured()
 
 
 def test_outage_alert_throttled_and_recovery_lists_missed(monkeypatch):
@@ -64,7 +75,7 @@ def test_outage_alert_throttled_and_recovery_lists_missed(monkeypatch):
     monkeypatch.setattr(alerts, "_outage", False)
     monkeypatch.setattr(alerts, "_last_alert_at", None)
     monkeypatch.setattr(alerts, "_missed", [])
-    llm.last_error = "Your credit balance is too low"
+    llm.restore_error(llm.StepError("subscription_limit", "Лимит подписки"))
 
     async def scenario():
         await alerts.report_llm_outage("@a")
@@ -73,7 +84,7 @@ def test_outage_alert_throttled_and_recovery_lists_missed(monkeypatch):
         await alerts.report_llm_ok()  # сбоя больше нет — молчим
 
     asyncio.run(scenario())
-    llm.last_error = None
+    llm.reset_thread_state()
     assert len(sent) == 2
     assert "ИИ недоступен" in sent[0] and "@a" in sent[0]
     assert "снова работает" in sent[1] and "@a, @b" in sent[1]
@@ -166,3 +177,33 @@ def test_retry_answers_only_leads_still_waiting(tmp_path, monkeypatch):
     assert asyncio.run(main.retry_missed_replies()) == ["@maria"]
     assert calls == [(101, "Расскажите пожалуйста", True, "tg")]
     assert alerts.missed_leads() == []
+
+
+def test_sales_invalid_json_is_deferred_without_hidden_retry(monkeypatch):
+    calls = []
+    def failed(*args, **kwargs):
+        calls.append(kwargs)
+        c._error.set(c.CallError("invalid_json", "Некорректный JSON"))
+        return None
+    monkeypatch.setattr(c, "call_json", failed)
+    assert llm.call_json("s", "u", schema=pipeline.SCORE_SCHEMA) is None
+    assert len(calls) == 1 and llm.thread_call_failed()
+    assert not llm.failure_is_outage()
+
+
+def test_bad_json_score_defers_quietly_without_alert(monkeypatch):
+    sent, missed = [], []
+
+    async def fake_outage(who, lead_id=None):
+        sent.append(who)
+
+    monkeypatch.setattr(alerts, "report_llm_outage", fake_outage)
+    monkeypatch.setattr(alerts, "remember_missed", lambda lead_id, who: missed.append((lead_id, who)))
+    _failed_call(monkeypatch, "invalid_json", "Некорректный JSON")
+    result, failed = alerts.run_llm_step(pipeline.score_message, "лид: сколько стоит?")
+    assert result.source != "llm" and failed is False
+    asyncio.run(alerts.report_llm_unanswered("@x", 5, api_failed=failed))
+    assert sent == [] and missed == [(5, "@x")]
+
+    asyncio.run(alerts.report_llm_unanswered("@y", 6, api_failed=True))
+    assert sent == ["@y"]

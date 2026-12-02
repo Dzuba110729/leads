@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import re
 
 from dataclasses import dataclass
@@ -26,6 +27,17 @@ from prompts import (
     WARMUP_STEP_TEXTS_OG1,
 )
 
+SCORE_SCHEMA = {
+    "type": "object", "additionalProperties": False,
+    "properties": {
+        "score": {"type": "integer", "minimum": 0, "maximum": 100},
+        "band": {"type": "string", "enum": ["cold", "warm_low", "warm", "hot", "very_hot"]},
+        "reasoning": {"type": "string"}, "refusal": {"type": "boolean"},
+        "trust_doubt": {"type": "boolean"}, "greeting": {"type": "boolean"},
+    },
+    "required": ["score", "band", "reasoning", "refusal", "trust_doubt", "greeting"],
+}
+
 BAND_BY_RANGE = [
     (0, 19, "cold"),
     (20, 39, "warm_low"),
@@ -45,6 +57,7 @@ class ScoreResult:
     source: str  # 'llm' | 'heuristic'
     refusal: bool = False  # лид отказался / вопрос уже решён — вежливо закрываем диалог
     trust_doubt: bool = False  # лид сомневается в лицензии/аккредитации или считает нас мошенниками
+    greeting: bool = False  # лид только поздоровался — отвечаем приветствием, а не молчим
 
 
 def band_for_score(score: int) -> str:
@@ -86,6 +99,7 @@ def alternatives_text(platform: str = "tg") -> str:
 EMAIL_REQUEST_TEXT = "Хорошо, напишите, пожалуйста, адрес почты."
 # Имя в профиле непонятное (ник, эмодзи, «Мама Димы») — спрашиваем перед передачей специалисту.
 NAME_REQUEST_TEXT = "И подскажите, пожалуйста, как к Вам обращаться?"
+GREETING_REPLY_TEXT = "Здравствуйте! Подскажите, пожалуйста, чем могу помочь? Подбираете школу для ребёнка?"
 CONTACT_THANKS_TEXT = "Хорошо, передаю Ваши контакты специалисту по данному направлению, он с Вами свяжется."
 
 EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
@@ -96,6 +110,8 @@ PHONE_REFUSAL_MARKERS = (
     "только в перепис", "в переписке", "нет возможности звон", "нет возможности говор", "не смогу звон",
     "не смогу говор", "без звонк", "плохая связь", "связь плох", "плохо со связью", "плохой связ",
     "телефонный разговор невозможен", "разговор, к сожалению, невозможен",
+    "лучше пис", "лучше в сообщ", "лучше сообщени", "лучше в тг", "лучше в телеграм", "пишите лучше",
+    "удобнее пис", "удобнее перепис", "удобнее в перепис", "удобнее в сообщ", "удобнее сообщени",
 )
 
 # Мессенджеры и почта: способ связи без номера телефона.
@@ -163,7 +179,12 @@ def accepted_specialist_offer(dialog_before: str, text: str) -> bool:
     if "?" not in offer or not ("специалист" in offer or "позвон" in offer or "созвон" in offer):
         return False
     answer = f" {text.lower().strip()} "
-    if "?" in text or any(m in answer for m in _NO_MARKERS):
+    if "?" in text:
+        return False
+    # «Лучше писать» на «удобно, если позвонит?» — согласие, только без звонка (номер не спросим).
+    if any(m in answer for m in PHONE_REFUSAL_MARKERS) and _mentions(text, _MESSENGER_MARKERS + ("писать",)):
+        return True
+    if any(m in answer for m in _NO_MARKERS):
         return False
     return any(re.search(rf"(?<![а-яa-z]){re.escape(m)}(?![а-яa-z])", answer) for m in _YES_MARKERS)
 
@@ -235,22 +256,45 @@ def _heuristic_score(text: str) -> int:
 
 def score_message(text: str) -> ScoreResult:
     system_prompt = SCORING_SYSTEM_PROMPT.format(business_context=BUSINESS_CONTEXT_OG1)
-    result = llm.call_json(system_prompt, text)
+    result = llm.call_json(system_prompt, text, schema=SCORE_SCHEMA)
+    return _score_result(result, text)
+
+
+def _score_result(result, text: str) -> ScoreResult:
     if result is not None:
         score = max(0, min(100, int(result.get("score", 0))))
         return ScoreResult(
             score=score,
-            band=result.get("band") or band_for_score(score),
+            # Бэнд — только по баллу: ИИ бывает ставит 82 и «hot», и лид не доходит до эскалации.
+            band=band_for_score(score),
             reasoning=str(result.get("reasoning", "")),
             source="llm",
             refusal=bool(result.get("refusal", False)),
             trust_doubt=bool(result.get("trust_doubt", False)),
+            greeting=bool(result.get("greeting", False)),
         )
     score = _heuristic_score(text)
     return ScoreResult(score=score, band=band_for_score(score), reasoning="эвристика по ключевым словам", source="heuristic")
 
 
-def generate_touch(band: str, funnel_stage: str, dialog_text: str) -> str:
+def we_replied(dialog_text: str) -> bool:
+    """В диалоге уже есть ответ бота или менеджера — значит, с лидом уже поздоровались."""
+    return any(line.startswith(("бот:", "менеджер:")) for line in dialog_text.split("\n"))
+
+
+def already_greeted_back(dialog_text: str) -> bool:
+    """Последний наш ответ — уже приветствие: на второе «здравствуйте» подряд не здороваемся снова."""
+    ours = [l for l in dialog_text.split("\n") if l.startswith(("бот:", "менеджер:"))]
+    return bool(ours) and ours[-1] == f"бот: {GREETING_REPLY_TEXT}"
+
+
+def _touch_prompt(band: str, funnel_stage: str, dialog_text: str) -> str:
+    if we_replied(dialog_text):
+        greeting_rule = ("Ты продолжаешь разговор от его лица: не здоровайся и не представляйся заново, не повторяй "
+                         "уже сказанное, отвечай на то, что лид сказал в ответ на слова менеджера.")
+    else:
+        greeting_rule = ("Лид написал нам первым, ему ещё никто не ответил: начни сообщение с «Здравствуйте!» "
+                         "и сразу ответь по сути его вопроса.")
     system_prompt = (
         f"{TEMPLATE_A_OG1}\n\n{MANAGER_STYLE_OG1}\n\nЭтап воронки лида: {funnel_stage}. Бэнд готовности: {band}.\n\n"
         f"АКТУАЛЬНЫЕ ТАРИФЫ И ЦЕНЫ og1 (реальные факты; цифры - только если лид спросил о стоимости):\n"
@@ -261,14 +305,20 @@ def generate_touch(band: str, funnel_stage: str, dialog_text: str) -> str:
         "не известен - цену «от» (не уклоняйся к менеджеру вместо ответа). Если про стоимость не "
         "спрашивал - цены не называй. Не выдумывай цифры и условия акций, которых нет в списке выше.\n\n"
         "Реплики «менеджер» в диалоге - это живой менеджер og1, который пишет с этого же аккаунта. "
-        "Ты продолжаешь разговор от его лица: не здоровайся и не представляйся заново, не повторяй "
-        "уже сказанное, отвечай на то, что лид сказал в ответ на слова менеджера."
+        + greeting_rule
     )
-    generated = llm.call_text(system_prompt, dialog_text)
+    return system_prompt
+
+
+def generate_touch(band: str, funnel_stage: str, dialog_text: str) -> str | None:
+    generated = llm.call_text(_touch_prompt(band, funnel_stage, dialog_text), dialog_text)
+    return _touch_result(generated)
+
+
+def _touch_result(generated):
     if generated:
         return generated
-    # Фолбэк без LLM: шаблон догрева по бэнду, нейтральный
-    return WARMUP_STEP_TEXTS_OG1.get(1, "Спасибо за интерес! Если появятся вопросы про тарифы og1 - пишите.")
+    return None
 
 
 def generate_closing(dialog_text: str) -> str | None:
@@ -301,10 +351,17 @@ class ExtractedOrder:
     summary: str
 
 
-def extract_order(dialog_text: str) -> ExtractedOrder:
+def extract_order(dialog_text: str) -> ExtractedOrder | None:
     """Шаг 4.1 ТЗ: определяет позицию заказа из диалога. Не хранит сырой текст лида —
     только короткую нейтральную сводку для CRM/оператора."""
     tariff = catalog.find_tariff(dialog_text)
+    estimate = kp.estimate_from_dialog(dialog_text) if tariff and tariff.name == "Индивидуальные репетиторы" else None
+    return _extract_order(tariff, estimate)
+
+
+def _extract_order(tariff, estimate) -> ExtractedOrder | None:
+    if tariff and tariff.name == "Индивидуальные репетиторы" and llm.thread_call_failed():
+        return None
     if tariff is None:
         return ExtractedOrder(
             tariff_name="не определён",
@@ -316,7 +373,6 @@ def extract_order(dialog_text: str) -> ExtractedOrder:
 
     department = catalog.route_department(tariff)
     if tariff.name == "Индивидуальные репетиторы":
-        estimate = kp.estimate_from_dialog(dialog_text)
         return ExtractedOrder(
             tariff_name=tariff.name,
             price=estimate.price,
@@ -337,9 +393,11 @@ def extract_order(dialog_text: str) -> ExtractedOrder:
     )
 
 
-def orientir_price(dialog_text: str) -> str:
+def orientir_price(dialog_text: str) -> str | None:
     """Read-only ориентир для тёплого лида, спрашивающего цену кастома (репетитор), без заявки."""
     estimate = kp.estimate_from_dialog(dialog_text)
+    if estimate is None:
+        return None
     return ORIENTIR_TEMPLATE.format(price=estimate.price)
 
 
@@ -396,3 +454,29 @@ def summarize_request(dialog_text: str) -> str | None:
     if not (dialog_text or "").strip():
         return None
     return llm.call_text(REQUEST_ESSENCE_PROMPT_OG1, dialog_text[-6000:], max_tokens=400)
+
+
+# Async sales entry points share conversions/prompts with the legacy sync API.
+# Codex inference uses its cancellable async adapter in the owning task.
+async def ascore_message(text: str) -> ScoreResult:
+    prompt = SCORING_SYSTEM_PROMPT.format(business_context=BUSINESS_CONTEXT_OG1)
+    return _score_result(await llm.acall_json(prompt, text, schema=SCORE_SCHEMA), text)
+
+
+async def agenerate_touch(band: str, funnel_stage: str, dialog_text: str) -> str | None:
+    prompt = await asyncio.to_thread(_touch_prompt, band, funnel_stage, dialog_text)
+    return _touch_result(await llm.acall_text(prompt, dialog_text))
+
+
+async def agenerate_closing(dialog_text: str) -> str | None:
+    return await llm.acall_text(f"{TEMPLATE_A_OG1}\n\n{MANAGER_STYLE_OG1}\n\n{CLOSING_PROMPT_OG1}", dialog_text)
+
+
+async def agenerate_trust_reply(dialog_text: str) -> str | None:
+    return await llm.acall_text(f"{TEMPLATE_A_OG1}\n\n{MANAGER_STYLE_OG1}\n\n{TRUST_REPLY_PROMPT_OG1}", dialog_text)
+
+
+async def aextract_order(dialog_text: str) -> ExtractedOrder | None:
+    tariff = catalog.find_tariff(dialog_text)
+    estimate = await kp.aestimate_from_dialog(dialog_text) if tariff and tariff.name == "Индивидуальные репетиторы" else None
+    return await asyncio.to_thread(_extract_order, tariff, estimate)

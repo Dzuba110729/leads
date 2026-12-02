@@ -41,7 +41,7 @@ import threading
 import time
 from collections import Counter
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
@@ -674,7 +674,7 @@ def open_context(playwright, headless: bool):
 
 def is_logged_in(page) -> bool:
     """Незалогиненного VK с /feed уводит на страницу входа — по адресу это и видно."""
-    page.goto("https://vk.com/feed", wait_until="domcontentloaded", timeout=30000)
+    goto(page, "https://vk.com/feed")
     page.wait_for_timeout(1500)  # редирект на вход бывает уже после загрузки, из JS
     parsed = urlparse(page.url)
     return parsed.hostname in ("vk.com", "vk.ru", "m.vk.com", "m.vk.ru") and parsed.path.startswith("/feed")
@@ -691,6 +691,77 @@ def access_problem(url: str) -> str | None:
     return None
 
 
+PAUSE_META_KEY = "vk_check_pause_until"
+_page_loads = 0  # сколько страниц VK открыто с запуска процесса — для лимита обхода ловца
+
+
+def page_loads() -> int:
+    return _page_loads
+
+
+def is_check(reason: str) -> bool:
+    """Проверка/капча (VK отпускает сам через несколько часов), а не выход из аккаунта (нужен человек)."""
+    text = (reason or "").lower()
+    return any(m in text for m in ("challenge", "captcha", "капч", "не робот", "слишком много запросов"))
+
+
+def start_pause(conn, now: datetime | None = None) -> datetime:
+    """После проверки VK аккаунт не трогают ни ловец, ни личка. Хранится в базе — переживает перезапуск."""
+    import db
+    import json
+
+    until = (now or datetime.now(timezone.utc)) + timedelta(hours=CONFIG.vk_check_pause_hours)
+    db.set_meta(conn, PAUSE_META_KEY, until.isoformat())
+    health = json.loads(db.get_meta(conn, "vk_sales_health") or "{}")
+    health.update(phase="paused", error="VK запросил проверку", pause_until=until.isoformat(), updated_at=db.now())
+    db.set_meta(conn, "vk_sales_health", json.dumps(health, ensure_ascii=False))
+    return until
+
+
+def pause_until(conn, now: datetime | None = None) -> datetime | None:
+    """До какого времени VK на паузе после проверки; None — паузы нет."""
+    import db
+
+    try:
+        until = datetime.fromisoformat(db.get_meta(conn, PAUSE_META_KEY) or "")
+    except ValueError:
+        return None
+    return until if until > (now or datetime.now(timezone.utc)) else None
+
+
+def clear_pause(conn) -> None:
+    import db
+
+    db.set_meta(conn, PAUSE_META_KEY, "")
+
+
+def msk(moment: datetime) -> str:
+    return moment.astimezone(ZoneInfo(VK_TIMEZONE)).strftime("%d.%m %H:%M МСК")
+
+
+class AccessDenied(RuntimeError):
+    """VK вместо страницы показал вход или проверку — дальше по этому аккаунту ходить нельзя."""
+
+
+def goto(page, url: str) -> None:
+    """page.goto с разбором таймаута: страница проверки VK (hash429) часто так и не догружается,
+    и без этого обход принимал её за обычный сбой сети — не останавливался и не звал оператора."""
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+    global _page_loads
+    _page_loads += 1
+    try:
+        page.goto(url, wait_until="domcontentloaded", timeout=30000)
+    except PlaywrightTimeoutError:
+        reason = access_problem(page.url)
+        if reason:
+            raise AccessDenied(reason) from None
+        raise
+    reason = access_problem(page.url)
+    if reason:
+        raise AccessDenied(reason)
+
+
 def ensure_access(page) -> None:
     """Проверка входа по уже открытой странице — без отдельного захода в /feed на каждый источник:
     лишние загрузки и приводили к проверке hash429, которую ловец принимал за выход из аккаунта."""
@@ -698,7 +769,7 @@ def ensure_access(page) -> None:
     if reason is None and not page.evaluate("() => (window.vk && window.vk.id) || 0") and not is_logged_in(page):
         reason = NOT_LOGGED_IN
     if reason:
-        raise RuntimeError(reason)
+        raise AccessDenied(reason)
 
 
 def _wait_selector(page, selector: str, timeout_ms: int) -> bool:
@@ -793,7 +864,7 @@ def fetch_new_messages(conn, source) -> int:
             context = open_context(p, headless=True)
             try:
                 page = context.pages[0] if context.pages else context.new_page()
-                page.goto(f"https://vk.com/{slug}", wait_until="domcontentloaded", timeout=30000)
+                goto(page, f"https://vk.com/{slug}")
                 ensure_access(page)
                 if not _wait_selector(page, "[data-post-id]", 15000):
                     raise RuntimeError(f"VK: на странице {source['url']} не нашлось постов — сообщество закрыто или ссылка неверная")
@@ -809,7 +880,7 @@ def fetch_new_messages(conn, source) -> int:
                          and (d := parse_vk_date(p_["date"], now)) is not None and d >= cutoff]
                 for post in fresh[:MAX_POSTS_OPENED]:
                     _pause(2.0, 2.0)
-                    page.goto(f"https://vk.com/wall{post['id']}", wait_until="domcontentloaded", timeout=30000)
+                    goto(page, f"https://vk.com/wall{post['id']}")
                     if not _wait_selector(page, "[data-testid=wall_comments_comment_root]", COMMENTS_WAIT_MS):
                         continue
                     comments = _collect_comments(page)
@@ -883,7 +954,7 @@ def _collect_chat(page, now: datetime, cutoff: datetime, after_id: int,
 
 
 def _open_chat(page, peer_id: int) -> None:
-    page.goto(chat_url(peer_id), wait_until="domcontentloaded", timeout=30000)
+    goto(page, chat_url(peer_id))
     ensure_access(page)
     if not _wait_selector(page, "[data-testid=me_main_content] .ConvoHistory__flow", 20000) \
             or f"/im/convo/{peer_id}" not in page.url:
@@ -950,7 +1021,7 @@ def list_joined_chats(max_steps: int = 15) -> list[tuple[int, str]]:
         context = open_context(p, headless=True)
         try:
             page = context.pages[0] if context.pages else context.new_page()
-            page.goto("https://vk.com/im", wait_until="domcontentloaded", timeout=30000)
+            goto(page, "https://vk.com/im")
             ensure_access(page)
             if not _wait_selector(page, "[data-testid=vkme_convo_list_item]", 20000):
                 return []

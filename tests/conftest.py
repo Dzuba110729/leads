@@ -2,14 +2,6 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def _no_real_claude_code(monkeypatch):
-    """Тесты не должны запускать настоящий Claude Code CLI (тратит лимиты подписки)."""
-    import claude_code
-
-    monkeypatch.setattr(claude_code, "call_text", lambda *a, **kw: None)
-
-
-@pytest.fixture(autouse=True)
 def _no_real_megabitra(monkeypatch):
     """Тесты не должны слать лидов в Megabitra: настройки из .env включают отправку,
     а тестовые лиды попадут в кабинет как настоящие (так уже случилось 2026-09-28)."""
@@ -24,3 +16,20 @@ def _no_real_megabitra(monkeypatch):
     import megabitra
     monkeypatch.setattr(megabitra, "push_lead", _blocked)
     monkeypatch.setattr(megabitra, "lead_ip", _blocked)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_codex(monkeypatch):
+    """Every ordinary test fails closed at the single subprocess boundary.
+
+    Adapter tests may replace this seam with a local Python fake, never Codex.
+    """
+    import codex_cli
+
+    def blocked(*args, **kwargs):
+        raise AssertionError("Real Codex CLI is forbidden in ordinary tests")
+
+    monkeypatch.setattr(codex_cli, "_spawn", blocked)
+    codex_cli.reset_thread_state()
+    import llm
+    llm.reset_thread_state()

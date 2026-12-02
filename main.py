@@ -1,12 +1,13 @@
 """Запуск: userbot (шаги 2-3) + бот-хэндофф (bot.py) + веб-CRM (crm.py) + фон (reminders, warmup).
 
-Один asyncio-процесс, общая SQLite-база — см. CLAUDE.md "Планируемая архитектура реализации".
+Один asyncio-процесс, общая SQLite-база — см. docs/project-context.md.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
 import tempfile
+from weakref import WeakValueDictionary
 from datetime import datetime, timedelta, timezone
 
 import uvicorn
@@ -15,6 +16,8 @@ from telethon import TelegramClient, events
 import alerts
 import contact_reminders
 import bot as bot_module
+import catcher_daily
+import catcher_service
 import db
 import guard
 import pipeline
@@ -80,7 +83,29 @@ async def _notify_blocked(event, text: str) -> None:
     await alerts.notify_operators(text)
 
 
+# One owner per lead across TG/VK incoming and retry, in this asyncio process.
+# Weak values release idle locks; waiters keep a strong reference until done.
+_lead_locks = WeakValueDictionary()
+
+
 async def process_lead_text(event, lead, text: str, who: str, saved: bool = False) -> None:
+    key = (id(asyncio.get_running_loop()), CONFIG.db_path, lead["id"])
+    lock = _lead_locks.setdefault(key, asyncio.Lock())
+    async with lock:
+        with db.session() as conn:
+            fresh = db.get_lead(conn, lead["id"])
+        if fresh is None or fresh["blocked"]:
+            return
+        if saved:
+            role, latest = last_turn(fresh["dialog_context"] or "")
+            # An incoming handler or another retry may already have answered, or
+            # have replaced this snapshot while this retry was waiting for ownership.
+            if role != "лид" or latest != text or fresh["dialog_context"] != lead["dialog_context"]:
+                return
+        await _process_lead_text(event, fresh, text, who, saved)
+
+
+async def _process_lead_text(event, lead, text: str, who: str, saved: bool = False) -> None:
     """Ядро шагов 2-4, не зависящее от канала: реплика лида → guard → статус/контакт → скоринг →
     касание, эскалация или молчание. `event` — событие Telethon или любой канал с тем же
     интерфейсом (`chat_id`, `async reply(text)`, `platform`), например vk_messenger.VkChannel.
@@ -97,9 +122,8 @@ async def process_lead_text(event, lead, text: str, who: str, saved: bool = Fals
         return  # «Веду сам»: реплику сохранили для контекста, отвечает менеджер
 
     # Шаг 8: защита от инъекций - до любого другого LLM-вызова.
-    # LLM-клиент синхронный, поэтому все его вызовы уходят в поток - иначе на 2-5 с
-    # замирает весь процесс (другие лиды, CRM, фоновые циклы).
-    guard_result = await asyncio.to_thread(guard.check, text)
+    # Codex вызывается асинхронно с отменой; legacy API остаётся в рабочем потоке.
+    guard_result, guard_api_failed = await alerts.arun_llm_step(guard.check, text, async_fn=guard.acheck)
     if guard_result.is_injection:
         with db.session() as conn:
             db.block_lead(conn, lead["id"], guard_result.reasoning)
@@ -151,13 +175,15 @@ async def process_lead_text(event, lead, text: str, who: str, saved: bool = Fals
         return
 
     if guard_outage:
-        await alerts.report_llm_outage(who, lead["id"])
+        await alerts.report_llm_unanswered(who, lead["id"], api_failed=guard_api_failed)
         return
 
     # Шаг 2.3: скоринг П1 - с учётом контекста диалога, не только последней реплики
-    score_result = await asyncio.to_thread(pipeline.score_message, dialog_context)
+    score_result, score_api_failed = await alerts.arun_llm_step(
+        pipeline.score_message, dialog_context, async_fn=pipeline.ascore_message
+    )
     if score_result.source != "llm" and alerts.llm_configured():
-        await alerts.report_llm_outage(who, lead["id"])
+        await alerts.report_llm_unanswered(who, lead["id"], api_failed=score_api_failed)
         return
     if score_result.source == "llm":
         await alerts.report_llm_ok()
@@ -176,7 +202,11 @@ async def process_lead_text(event, lead, text: str, who: str, saved: bool = Fals
     if score_result.band == "cold":
         if score_result.refusal and not lead["declined_at"]:
             await _close_politely(event, lead, dialog_context, who)
-        return  # молчим
+        elif score_result.greeting and not pipeline.already_greeted_back(dialog_context):
+            # Лид написал первым и пока только поздоровался — здороваемся в ответ и спрашиваем, чем помочь.
+            await _reply(event, pipeline.GREETING_REPLY_TEXT, lead_id=lead["id"])
+            logger.info("GREETING lead=%s: ответили на приветствие", tg_id)
+        return  # иначе молчим
 
     if score_result.band == "very_hot":
         await _escalate(event, lead, dialog_context, score_result, who)
@@ -186,11 +216,12 @@ async def process_lead_text(event, lead, text: str, who: str, saved: bool = Fals
     # на входящее сообщение лида (шаг 2 методики - отвечаем на каждое сообщение по баллу), а не
     # проактивный прогрев затихших (шаг 3, daily_warmup_task) - там зазор по-прежнему действует.
     funnel_stage = "интерес"  # PLACEHOLDER: воронка не детализирована пользователем (см. og1/PLAN.md п.6)
-    touch, failed = await asyncio.to_thread(
-        alerts.run_llm_step, pipeline.generate_touch, score_result.band, funnel_stage, dialog_context
+    touch, failed = await alerts.arun_llm_step(
+        pipeline.generate_touch, score_result.band, funnel_stage, dialog_context,
+        async_fn=pipeline.agenerate_touch,
     )
-    if failed:  # generate_touch при сбое тихо подставляет шаблон — такой не шлём
-        await alerts.report_llm_outage(who, lead["id"])
+    if failed or not touch:
+        await alerts.report_llm_unanswered(who, lead["id"], api_failed=failed)
         return
     await _reply(event, touch, lead_id=lead["id"])
     with db.session() as conn:
@@ -199,9 +230,11 @@ async def process_lead_text(event, lead, text: str, who: str, saved: bool = Fals
 
 async def _close_politely(event, lead, dialog_context: str, who: str) -> None:
     """Лид отказался или вопрос уже решён: одно тёплое завершение вместо молчания, прогрев стоп."""
-    closing, failed = await asyncio.to_thread(alerts.run_llm_step, pipeline.generate_closing, dialog_context)
+    closing, failed = await alerts.arun_llm_step(
+        pipeline.generate_closing, dialog_context, async_fn=pipeline.agenerate_closing
+    )
     if failed or not closing:
-        await alerts.report_llm_outage(who, lead["id"])
+        await alerts.report_llm_unanswered(who, lead["id"], api_failed=failed)
         return
     await _reply(event, closing, lead_id=lead["id"])
     with db.session() as conn:
@@ -212,9 +245,11 @@ async def _close_politely(event, lead, dialog_context: str, who: str) -> None:
 async def _answer_trust_doubt(event, lead, dialog_context: str, who: str) -> None:
     """Лид сомневается в лицензии/аккредитации или зовёт нас мошенниками: молчание выглядит как
     признание, поэтому бот спокойно отвечает (нас путают с onlineschool-1.ru) и зовёт менеджера."""
-    reply, failed = await asyncio.to_thread(alerts.run_llm_step, pipeline.generate_trust_reply, dialog_context)
+    reply, failed = await alerts.arun_llm_step(
+        pipeline.generate_trust_reply, dialog_context, async_fn=pipeline.agenerate_trust_reply
+    )
     if failed or not reply:
-        await alerts.report_llm_outage(who, lead["id"])
+        await alerts.report_llm_unanswered(who, lead["id"], api_failed=failed)
         return
     await _reply(event, reply, lead_id=lead["id"])
     logger.info("TRUST lead=%s: сомнение в школе, отправлен ответ", lead["tg_id"])
@@ -426,9 +461,11 @@ async def _escalate(event, lead, dialog_text: str, score_result: pipeline.ScoreR
         await _reply(event, pipeline.CALL_REQUEST_AGAIN_TEXT, lead_id=lead["id"])
         return
 
-    extracted, failed = await asyncio.to_thread(alerts.run_llm_step, pipeline.extract_order, dialog_text)
-    if failed:  # без ИИ заявка собралась бы из догадок — ждём, пока ИИ заработает
-        await alerts.report_llm_outage(who or f"ID {lead['tg_id']}", lead["id"])
+    extracted, failed = await alerts.arun_llm_step(
+        pipeline.extract_order, dialog_text, async_fn=pipeline.aextract_order
+    )
+    if failed or extracted is None:
+        await alerts.report_llm_unanswered(who or f"ID {lead['tg_id']}", lead["id"], api_failed=failed)
         return
     with db.session() as conn:
         order = db.create_order(
@@ -531,7 +568,6 @@ async def missed_replies_task() -> None:
     while True:
         await asyncio.sleep(MISSED_RETRY_EVERY)
         try:
-            await alerts.resend_undelivered()
             if runtime.userbot is not None and runtime.userbot.is_connected():
                 await hand_off_unnamed()
                 await contact_reminders.run_once()
@@ -657,13 +693,16 @@ async def catch_up_missed(userbot, alive_at: str | None) -> int:
 
 
 def build_userbot() -> TelegramClient | None:
+    from telegram_transport import client_options
+
     if not (CONFIG.tg_api_id and CONFIG.tg_api_hash):
         return None
     if CONFIG.tg_string_session:
         from telethon.sessions import StringSession
 
-        return TelegramClient(StringSession(CONFIG.tg_string_session), CONFIG.tg_api_id, CONFIG.tg_api_hash)
-    return TelegramClient("og1_userbot", CONFIG.tg_api_id, CONFIG.tg_api_hash)
+        return TelegramClient(StringSession(CONFIG.tg_string_session), CONFIG.tg_api_id, CONFIG.tg_api_hash,
+                              **client_options())
+    return TelegramClient("og1_userbot", CONFIG.tg_api_id, CONFIG.tg_api_hash, **client_options())
 
 
 async def backfill_lead_names(userbot) -> None:
@@ -691,9 +730,10 @@ async def run_userbot_forever(userbot, retry_delays: tuple[int, ...] = USERBOT_R
     names_filled = False
     while True:
         heartbeat = None
+        connected_at = None
         try:
             await asyncio.wait_for(userbot.start(phone=CONFIG.tg_phone or None), USERBOT_START_TIMEOUT)
-            attempt = 0
+            connected_at = asyncio.get_running_loop().time()
             logger.info("userbot на связи")
             with db.session() as conn:
                 alive_at = db.get_meta(conn, USERBOT_ALIVE_KEY)
@@ -713,10 +753,13 @@ async def run_userbot_forever(userbot, retry_delays: tuple[int, ...] = USERBOT_R
         finally:
             if heartbeat is not None:
                 heartbeat.cancel()
-        try:
-            await userbot.disconnect()
-        except Exception:
-            pass
+                await asyncio.gather(heartbeat, return_exceptions=True)
+            try:
+                await asyncio.wait_for(userbot.disconnect(), 10)
+            except (ConnectionError, OSError, asyncio.TimeoutError):
+                logger.warning("userbot: закрытие соединения после сетевого сбоя")
+        if connected_at is not None and asyncio.get_running_loop().time() - connected_at >= 60:
+            attempt = 0
         delay = retry_delays[min(attempt, len(retry_delays) - 1)]
         attempt += 1
         logger.info("userbot: повторное подключение через %s с", delay)
@@ -724,14 +767,19 @@ async def run_userbot_forever(userbot, retry_delays: tuple[int, ...] = USERBOT_R
 
 
 async def main() -> None:
-    with db.session():
-        pass  # прогреть/создать схему на старте
+    from telegram_transport import poll_bot
+
+    with db.session() as conn:
+        catcher_service.prepare_queue(conn)
 
     cashier_bot = bot_module.build_bot() if CONFIG.cashier_bot_active else None
     userbot = build_userbot()
 
     tasks = [daily_warmup_task(userbot), reminders.run_forever(cashier_bot, userbot), missed_replies_task(),
-             site_prices.refresh_task()]
+             site_prices.refresh_task(), catcher_daily.run_forever(), catcher_service.analysis_worker(),
+             catcher_service.resume_interrupted_tg_fetch(), alerts.delivery_worker()]
+    import analytics_google
+    tasks.append(analytics_google.run_forever())
 
     if userbot is not None:
 
@@ -765,7 +813,7 @@ async def main() -> None:
         else:
             feed_dp = Dispatcher()
         feed_dp.include_router(ready_bot.router)
-        tasks.append(feed_dp.start_polling(feed_bot))
+        tasks.append(poll_bot(feed_dp, feed_bot))
     else:
         logger.warning("BOT_TOKEN не задан — лента готовых лидов не запущена")
 
@@ -774,7 +822,7 @@ async def main() -> None:
 
         if not CONFIG.agent_allowed_ids:
             logger.warning("AGENT_ALLOWED_IDS пуст — агент будет отвечать всем только подсказкой с их ID")
-        tasks.append(agent_bot.agent_dp.start_polling(agent_bot.build_agent_bot()))
+        tasks.append(poll_bot(agent_bot.agent_dp, agent_bot.build_agent_bot()))
     else:
         logger.info("AGENT_BOT_TOKEN не задан — ТГ-агент не запущен")
 

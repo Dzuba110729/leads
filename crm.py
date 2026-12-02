@@ -136,7 +136,7 @@ async def dashboard(request: Request):
         leads_count = conn.execute("SELECT COUNT(*) AS n FROM leads").fetchone()["n"]
         catcher_db.migrate(conn)
         new_candidates_count = conn.execute(
-            "SELECT COUNT(*) AS n FROM catch_candidates WHERE status = 'new'"
+            "SELECT COUNT(*) AS n FROM catch_candidates WHERE status = 'new' AND confidence='high' AND rejected_at IS NULL"
         ).fetchone()["n"]
 
     open_orders_sum = sum(o["price"] or 0 for o in orders)

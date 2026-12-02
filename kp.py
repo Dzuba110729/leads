@@ -23,6 +23,17 @@ EXTRACT_SYSTEM_PROMPT = """\
 """
 
 
+KP_SCHEMA = {
+    "type": "object", "additionalProperties": False,
+    "properties": {
+        "subjects": {"type": ["integer", "null"], "minimum": 1},
+        "hours_per_week": {"type": ["number", "null"], "exclusiveMinimum": 0},
+        "weeks": {"type": ["integer", "null"], "minimum": 1},
+    },
+    "required": ["subjects", "hours_per_week", "weeks"],
+}
+
+
 @dataclass
 class KpEstimate:
     price: float
@@ -38,9 +49,15 @@ def compute(hours_per_week: float, weeks: float, subjects: int = 1) -> float:
     return round(with_overhead * (1 + MARKUP_PCT), -1)  # округление до 10 ₽
 
 
-def estimate_from_dialog(dialog_text: str) -> KpEstimate:
+def estimate_from_dialog(dialog_text: str) -> KpEstimate | None:
     """Пытается LLM-матчем достать параметры; если не хватает данных — needs_estimator=True."""
-    extracted = llm.call_json(EXTRACT_SYSTEM_PROMPT, dialog_text)
+    extracted = llm.call_json(EXTRACT_SYSTEM_PROMPT, dialog_text, schema=KP_SCHEMA)
+    return _estimate(extracted)
+
+
+def _estimate(extracted) -> KpEstimate | None:
+    if llm.thread_call_failed():
+        return None
     subjects = extracted.get("subjects") if extracted else None
     hours = extracted.get("hours_per_week") if extracted else None
     weeks = extracted.get("weeks") if extracted else None
@@ -66,3 +83,7 @@ def estimate_from_dialog(dialog_text: str) -> KpEstimate:
         subjects=default_subjects,
         needs_estimator=True,
     )
+
+
+async def aestimate_from_dialog(dialog_text: str) -> KpEstimate | None:
+    return _estimate(await llm.acall_json(EXTRACT_SYSTEM_PROMPT, dialog_text, schema=KP_SCHEMA))

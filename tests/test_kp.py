@@ -8,8 +8,8 @@ def test_compute_matches_formula():
     assert price == 10920.0
 
 
-def test_estimate_from_dialog_without_llm_flags_needs_estimator(monkeypatch):
-    monkeypatch.setattr("llm.available", lambda: False)
+def test_estimate_from_valid_nulls_flags_needs_estimator(monkeypatch):
+    monkeypatch.setattr("llm.call_json", lambda *a, **kw: {"subjects": None, "hours_per_week": None, "weeks": None})
     estimate = kp.estimate_from_dialog("нужен репетитор по математике, без деталей")
     assert estimate.needs_estimator
     assert estimate.price > 0

@@ -1,6 +1,8 @@
 """Диалоги продаж в личке VK: тот же продавец, что в Telegram, но транспорт — настоящий браузер.
 
-Оператор сам пишет первым лиду, найденному ловцом в VK (кнопка «✅ Написал» в карточке кандидата).
+Первое сообщение лиду, найденному ловцом в VK, пишет либо оператор сам (кнопка «✅ Написал» в
+карточке кандидата), либо бот по кнопке «🤖 Написать в ВК»: текст заготовки кладётся в vk_first_outbox
+и уходит браузером на ближайшем тике (поллер будится сразу), оператору — уведомление о результате.
 Когда человек отвечает в личку, этот поллер раз в VK_SALES_POLL_SECONDS открывает веб-мессенджер
 (Playwright, headless, профиль `secrets/vk_browser_profile` — ОСНОВНОЙ личный аккаунт оператора),
 находит диалоги с непрочитанным от лидов из белого списка, читает новые сообщения и передаёт их
@@ -8,7 +10,7 @@
 сбор контакта, карточка в ленту готовых лидов, manual_mode.
 
 Безопасность (это личный аккаунт):
-- VK_SALES_ENABLED=0 по умолчанию; первым бот не пишет никогда; беседы (peer ≥ 2e9) не трогает;
+- VK_SALES_ENABLED=0 по умолчанию; первым бот пишет только по кнопке оператора; беседы (peer ≥ 2e9) не трогает;
 - открывает только диалоги лидов из белого списка: кандидат VK, которому оператор написал
   («✅ Написал» → catch_candidates.status='contacted'), или VK-лид, уже заведённый в leads.
   Из списка диалогов слева берутся только строки белого списка (peer id, имя, превью);
@@ -73,6 +75,7 @@ class Status:
     last_ok_at: str | None = None
     last_error: str | None = None
     halted: str | None = None  # причина остановки отправки (капча и т.п.) — до перезапуска/«Возобновить»
+    auto_resume: bool = False  # остановка из-за проверки VK — снимется сама, когда кончится пауза
     dialogs: int = 0  # диалогов в белом списке с известным peer id
     skipped_busy: int = 0  # тиков пропущено: браузер держал ловец
 
@@ -84,6 +87,9 @@ def resume() -> None:
     """Ручное «Возобновить» из ⚙️ Система после того, как оператор разобрался с капчей."""
     STATUS.halted = None
     STATUS.last_error = None
+    STATUS.auto_resume = False
+    with db.session() as conn:
+        vk_browser.clear_pause(conn)
 
 
 # --- чистые функции (тестируются без браузера) -------------------------------------------------
@@ -249,12 +255,15 @@ def rate_allows(global_times: list[datetime], dialog_times: list[datetime], now:
     return None
 
 
-def detect_block(url: str, body_text: str, self_id: int | None) -> str | None:
+def detect_block(url: str, body_text: str, self_id: int | None, *, require_identity: bool = True) -> str | None:
     """Признаки, при которых отправку надо остановить: выход из аккаунта, капча, блокировка."""
     parsed = (url or "").lower()
-    if any(m in parsed for m in ("/login", "id.vk.com", "/challenge", "act=blocked", "/blocked")):
-        return f"VK открыл служебную страницу ({url}) — похоже, аккаунт разлогинен или проверка"
-    if not self_id:
+    problem = vk_browser.access_problem(url)
+    if problem:
+        return problem
+    if any(m in parsed for m in ("/login", "id.vk.", "/challenge", "act=blocked", "/blocked")):
+        return "VK открыл страницу блокировки аккаунта"
+    if require_identity and not self_id:
         return "VK: аккаунт не залогинен в браузере"
     lowered = (body_text or "").lower()
     for marker in BLOCK_MARKERS:
@@ -363,6 +372,92 @@ def queue_for_lead(tg_id: int, text: str) -> None:
         enqueue_outbox(conn, lead["id"], text)
 
 
+# --- первое сообщение кандидату ловца (кнопка «🤖 Написать в ВК») ------------------------------------
+
+FIRST_MAX_AGE = timedelta(hours=24)  # не ушло за сутки (вне рабочих часов, лимит) — выбрасываем
+
+
+def first_target(path: str | None) -> str | None:
+    """Профиль, которому можно написать в личку: id…/короткое имя; сообщества — нет."""
+    path = (path or "").strip().strip("/")
+    if not path or re.fullmatch(r"(club|public|event)\d+", path):
+        return None
+    return path
+
+
+def _candidate(conn, candidate_id: int):
+    return conn.execute(
+        """SELECT catch_candidates.*, raw_messages.author AS author_name,
+                  raw_messages.author_username AS author_username, source_chats.platform AS source_platform
+           FROM catch_candidates
+           JOIN raw_messages ON raw_messages.id = catch_candidates.raw_message_id
+           JOIN source_chats ON source_chats.id = raw_messages.source_chat_id
+           WHERE catch_candidates.id = ?""",
+        (candidate_id,),
+    ).fetchone()
+
+
+def queue_first_message(candidate_id: int) -> str:
+    """Ставит заготовку первого сообщения в очередь и отмечает кандидата «написали» (тогда его
+    ответ попадёт в белый список поллера). Возвращает имя для подписи; нельзя — RuntimeError."""
+    if not CONFIG.vk_sales_enabled:
+        raise RuntimeError("диалоги VK выключены (VK_SALES_ENABLED=0)")
+    if STATUS.halted:
+        raise RuntimeError(f"отправка в VK остановлена: {STATUS.halted}")
+    with db.session() as conn:
+        catcher_db.migrate(conn)
+        c = _candidate(conn, candidate_id)
+        if c is None or c["source_platform"] != "vk":
+            raise RuntimeError("это не кандидат из VK")
+        if c["rejected_at"]:
+            raise RuntimeError("кандидат отклонён оператором")
+        path = first_target(c["author_username"])
+        if not path:
+            raise RuntimeError("у кандидата нет ссылки на личную страницу VK")
+        text = (c["opener_text"] or "").strip()
+        if not text:
+            raise RuntimeError("нет заготовки первого сообщения")
+        if conn.execute("SELECT 1 FROM vk_first_outbox WHERE candidate_id = ?", (candidate_id,)).fetchone():
+            raise RuntimeError("этому кандидату уже отправляли")
+        conn.execute(
+            "INSERT INTO vk_first_outbox (candidate_id, path, name, quote, text, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (candidate_id, path, c["author_name"], c["quote"], text, db.now()),
+        )
+        catcher_db.mark_contacted(conn, candidate_id)
+    wake()
+    return c["author_name"] or f"vk.com/{path}"
+
+
+def pending_first(conn) -> list:
+    return conn.execute(
+        "SELECT * FROM vk_first_outbox WHERE sent_at IS NULL AND error IS NULL ORDER BY id"
+    ).fetchall()
+
+
+def finish_first(conn, item_id: int, error: str | None = None, peer_id: int | None = None,
+                 lead_id: int | None = None) -> None:
+    if error:
+        conn.execute("UPDATE vk_first_outbox SET error = ?, peer_id = ? WHERE id = ?", (error, peer_id, item_id))
+    else:
+        conn.execute("UPDATE vk_first_outbox SET sent_at = ?, peer_id = ?, lead_id = ? WHERE id = ?",
+                     (db.now(), peer_id, lead_id, item_id))
+
+
+_WAKE: asyncio.Event | None = None
+
+
+def _wake_event() -> asyncio.Event:
+    global _WAKE
+    if _WAKE is None:
+        _WAKE = asyncio.Event()
+    return _WAKE
+
+
+def wake() -> None:
+    """Разбудить поллер раньше срока (кнопка «Написать» не должна ждать 15 минут)."""
+    _wake_event().set()
+
+
 # --- браузер (всё — в одном потоке сессии) ---------------------------------------------------------
 
 LIST_JS = r"""
@@ -399,6 +494,14 @@ class VkBlocked(RuntimeError):
     """Капча / проверка / выход из аккаунта — останавливаем отправку в VK."""
 
 
+class ClosedDialog(RuntimeError):
+    """Написать нельзя: личка закрыта (в отличие от VkBlocked отправку другим не останавливаем)."""
+
+
+class MessengerNotReady(RuntimeError):
+    """Страница не показала список диалогов; это не доказательство выхода из аккаунта."""
+
+
 class BrowserSession:
     """Браузер на тик поллера. Все вызовы Playwright — через call(), в одном потоке."""
 
@@ -423,10 +526,21 @@ class BrowserSession:
         self._pw = sync_playwright().start()
         self._ctx = vk_browser.open_context(self._pw, headless=True)
         self.page = self._ctx.pages[0] if self._ctx.pages else self._ctx.new_page()
-        self.page.goto(IM_URL, wait_until="domcontentloaded", timeout=30000)
-        vk_browser._wait_selector(self.page, "[data-testid=vkme_convo_list_item]", 20000)
+        self._goto(IM_URL)
+        self._wait_list()
         self.page.wait_for_timeout(1500 + random.randint(0, 1500))
         self.check_block()
+
+    def _wait_list(self) -> None:
+        if not vk_browser._wait_selector(self.page, "[data-testid=vkme_convo_list_item]", 20000):
+            # Проверка/капча важнее таймаута UI. Отсутствие window.vk на ещё
+            # неготовой странице само по себе не означает logout.
+            state = self.page.evaluate(STATE_JS)
+            problem = detect_block(self.page.url, state.get("text", ""), state.get("self"),
+                                   require_identity=False)
+            if problem or state.get("captcha"):
+                raise VkBlocked(problem or "VK показал капчу")
+            raise MessengerNotReady("VK: список диалогов не загрузился за 20 с")
 
     def _close(self) -> None:
         try:
@@ -442,6 +556,12 @@ class BrowserSession:
                     self._locked = False
                     vk_browser.PROFILE_LOCK.release()
 
+    def _goto(self, url: str) -> None:
+        try:
+            vk_browser.goto(self.page, url)
+        except vk_browser.AccessDenied as exc:
+            raise VkBlocked(str(exc)) from None
+
     def check_block(self) -> None:
         state = self.page.evaluate(STATE_JS)
         self.self_id = int(state.get("self") or 0) or None
@@ -453,14 +573,15 @@ class BrowserSession:
 
     def read_list(self, peers: list[int]) -> list[dict]:
         if "/im" not in self.page.url or "/im/convo/" in self.page.url:
-            self.page.goto(IM_URL, wait_until="domcontentloaded", timeout=30000)
-            vk_browser._wait_selector(self.page, "[data-testid=vkme_convo_list_item]", 20000)
+            self._goto(IM_URL)
+            self._wait_list()
             self.page.wait_for_timeout(1200 + random.randint(0, 800))
+        self.check_block()
         return self.page.evaluate(LIST_JS, [str(p) for p in peers])
 
     def resolve_profile(self, path: str) -> int | None:
         vk_browser._pause(2.0, 2.0)
-        self.page.goto(f"https://vk.com/{path}", wait_until="domcontentloaded", timeout=30000)
+        self._goto(f"https://vk.com/{path}")
         self.page.wait_for_timeout(1500)
         self.check_block()
         return parse_profile_id(self.page.content(), path)
@@ -469,7 +590,7 @@ class BrowserSession:
         if f"/im/convo/{peer_id}" in self.page.url:
             return
         vk_browser._pause(1.0, 1.5)
-        self.page.goto(vk_browser.chat_url(peer_id), wait_until="domcontentloaded", timeout=30000)
+        self._goto(vk_browser.chat_url(peer_id))
         if f"/im/convo/{peer_id}" not in self.page.url:
             self.check_block()
             raise RuntimeError(f"диалог {peer_id} не открылся")
@@ -489,6 +610,8 @@ class BrowserSession:
         (None — отправилось, но в истории не нашли)."""
         self._open_dialog(peer_id)
         before = vk_browser._max_key(self.page.evaluate(vk_browser.COLLECT_CHAT_JS)["items"])
+        if not vk_browser._wait_selector(self.page, "[data-testid=vkme_composer_input]", 8000):
+            raise ClosedDialog("VK: поля ввода нет — человек закрыл личные сообщения")
         box = self.page.locator("[data-testid=vkme_composer_input]").first
         box.click()
         self.page.wait_for_timeout(400 + random.randint(0, 600))
@@ -574,10 +697,23 @@ async def _halt(reason: str) -> None:
     import alerts
 
     first = STATUS.halted is None
+    until = None
+    if vk_browser.is_check(reason):
+        with db.session() as conn:
+            until = vk_browser.start_pause(conn)
+        reason = f"{reason} — пауза до {vk_browser.msk(until)}"
+        STATUS.auto_resume = True
     STATUS.halted = reason
     STATUS.last_error = reason
+    _save_health("blocked")
     logger.error("VK SALES HALTED: %s", reason)
-    if first:
+    if first and until:
+        await alerts.notify_operators(
+            f"⏸ VK показал проверку на робота — личку и ловец VK не трогаю до {vk_browser.msk(until)}, "
+            "потом бот попробует сам.\n\nЕсли проверка повторится — зайдите в VK с этого аккаунта "
+            "(vk_browser_login.py), нажмите «Продолжить», затем «Возобновить VK» в ⚙️ Система."
+        )
+    elif first:
         await alerts.notify_operators(
             f"⛔ Диалоги в VK остановлены: {reason}.\n\n"
             "Бот больше не отвечает в личке VK. Зайдите в VK с этого аккаунта (vk_browser_login.py), "
@@ -669,24 +805,96 @@ async def _send_outbox(session: BrowserSession) -> list[int]:
     return sent
 
 
+async def _resolve_peer(session: BrowserSession, path: str) -> int | None:
+    peer = local_profile_id(path)
+    if peer:
+        return peer
+    with db.session() as conn:
+        row = conn.execute("SELECT user_id FROM vk_peers WHERE path = ?", (path.lower(),)).fetchone()
+    if row:
+        return row["user_id"]
+    peer = await session.call(lambda s: s.resolve_profile(path))
+    if peer:
+        with db.session() as conn:
+            save_peer(conn, path, peer)
+    return peer
+
+
+async def _send_first(session: BrowserSession) -> list[int]:
+    """Первые сообщения кандидатам ловца. Лид заводится сразу (touch=False), заготовка и цитата
+    из группы пишутся в его историю — продавец, получив ответ, знает, с чего начался разговор."""
+    import alerts
+
+    with db.session() as conn:
+        items = pending_first(conn)
+    sent: list[int] = []
+    for item in items:
+        who = f"{item['name'] or 'VK'} (vk.com/{item['path']})"
+        if datetime.now(timezone.utc) - _parse_ts(item["created_at"]) > FIRST_MAX_AGE:
+            with db.session() as conn:
+                finish_first(conn, item["id"], "устарело")
+            await alerts.notify_operators(f"⌛ Не успел написать {who} за сутки — напишите сами, если ещё актуально.")
+            continue
+        peer: int | None = None
+        try:
+            peer = await _resolve_peer(session, item["path"])
+            if not peer or is_group_peer(peer) or peer == session.self_id:
+                raise ClosedDialog("не нашёл личную страницу VK")
+            with db.session() as conn:
+                candidate = catcher_db.get_candidate(conn, item["candidate_id"])
+                if candidate is None or candidate["rejected_at"]:
+                    finish_first(conn, item["id"], "отклонён оператором")
+                    continue
+                if check_rate(conn, peer):
+                    return sent  # лимит — остальное подождёт следующего тика
+                lead = db.get_or_create_vk_lead(conn, peer, item["path"], item["name"], touch=False)
+                if lead["blocked"] or lead["manual_mode"]:
+                    raise ClosedDialog("лид в ручном режиме или заблокирован")
+            await VkChannel(session, peer).reply(item["text"])
+        except VkBlocked:
+            raise
+        except Exception as exc:
+            logger.exception("VK first %s не ушло", item["id"])
+            with db.session() as conn:
+                finish_first(conn, item["id"], str(exc)[:200], peer)
+            await alerts.notify_operators(f"❌ Не получилось написать {who}: {exc}")
+            continue
+        with db.session() as conn:
+            if item["quote"]:
+                db.append_dialog_context(conn, lead["id"], "лид", f"[комментарий в группе VK] {item['quote']}")
+            db.append_dialog_context(conn, lead["id"], "менеджер", item["text"])
+            dialog = get_dialog(conn, peer)
+            save_dialog(conn, peer, lead["id"], dialog["last_cmid"] if dialog else 0, None)
+            finish_first(conn, item["id"], peer_id=peer, lead_id=lead["id"])
+        sent.append(peer)
+        logger.info("VK FIRST candidate=%s peer=%s: первое сообщение отправлено", item["candidate_id"], peer)
+        await alerts.notify_operators(f"✉️ Написал в VK {who}:\n«{item['text']}»\n\nОтвет обработает бот.")
+    return sent
+
+
 async def poll_once(hooks: Hooks) -> None:
     """Один тик: список диалогов → новые сообщения лидов из белого списка → ядро продавца."""
     STATUS.last_poll_at = db.now()
+    _save_health("checking")
     if not vk_browser.session_ready():
         STATUS.last_error = "браузер VK не залогинен (vk_browser_login.py)"
+        _save_health("not_configured")
         return
     with db.session() as conn:
         rate_limited = rate_allows(sent_times(conn), [], datetime.now(timezone.utc),
                                    CONFIG.vk_sales_max_per_hour, 10 ** 6)
         has_outbox = bool(pending_outbox(conn))
+        has_first = bool(pending_first(conn))
     if rate_limited:
         STATUS.last_error = rate_limited
+        _save_health("rate_limited")
         logger.info("VK: %s — тик пропущен", rate_limited)
         return
     try:
         session = await open_session()
     except vk_browser.ProfileBusy as exc:
         STATUS.skipped_busy += 1
+        _save_health("busy")
         logger.info("VK: %s — тик пропущен", exc)
         return
     except VkBlocked as exc:
@@ -707,6 +915,7 @@ async def poll_once(hooks: Hooks) -> None:
                 logger.warning("VK: не удалось узнать id профиля %s", path)
         STATUS.dialogs = len(peers)
         replied: list[int] = []
+        dialog_errors = 0
         if peers:
             rows = await session.call(lambda s: s.read_list(list(peers)))
             for row in rows:
@@ -729,16 +938,30 @@ async def poll_once(hooks: Hooks) -> None:
                 except VkBlocked:
                     raise
                 except Exception as exc:
-                    STATUS.last_error = f"диалог {peer_id}: {exc}"
+                    dialog_errors += 1
                     logger.exception("VK: диалог %s не обработан", peer_id)
         if has_outbox:
             replied += await _send_outbox(session)
+        if has_first:
+            replied += await _send_first(session)
         if replied:
             # превью в списке сменилось на ответ бота — запоминаем, чтобы не открывать диалог зря
             for row in await session.call(lambda s: s.read_list(replied)):
+                preview = row.get("preview") or ""
+                if not preview.startswith("Вы:"):
+                    # Пока шла отправка, лид уже ответил: не запоминаем его ответ как «виденный»,
+                    # иначе следующий тик решит, что в диалоге ничего не менялось.
+                    continue
                 with db.session() as conn:
-                    save_dialog(conn, int(row["peer"]), None, 0, row.get("preview"))
-        STATUS.last_ok_at = db.now()
+                    save_dialog(conn, int(row["peer"]), None, 0, preview)
+        if dialog_errors:
+            STATUS.last_error = f"VK: не обработано диалогов: {dialog_errors}"
+            _save_health("partial")
+        else:
+            STATUS.last_ok_at = db.now()
+            STATUS.last_error = None
+            _save_health("ok")
+            logger.info("VK poll ok: whitelist=%s", STATUS.dialogs)
     except VkBlocked as exc:
         await _halt(str(exc))
     finally:
@@ -761,6 +984,18 @@ def in_working_hours(now: datetime | None = None, spec: str | None = None) -> bo
     return hour >= start or hour < end
 
 
+def _save_health(phase: str) -> None:
+    import json
+
+    with db.session() as conn:
+        previous = json.loads(db.get_meta(conn, "vk_sales_health") or "{}")
+        db.set_meta(conn, "vk_sales_health", json.dumps({
+            "phase": phase, "last_poll_at": STATUS.last_poll_at or previous.get("last_poll_at"),
+            "last_ok_at": STATUS.last_ok_at or previous.get("last_ok_at"),
+            "error": "VK запросил проверку" if phase == "paused" else STATUS.last_error,
+            "updated_at": db.now()}, ensure_ascii=False))
+
+
 async def run_forever(hooks: Hooks) -> None:
     """Фоновая задача main.py. Флаг VK_SALES_ENABLED смотрится на каждом тике."""
     if not CONFIG.vk_sales_enabled:
@@ -770,10 +1005,32 @@ async def run_forever(hooks: Hooks) -> None:
                     CONFIG.vk_sales_max_per_hour, CONFIG.vk_sales_hours)
     await asyncio.sleep(30)  # дать процессу подняться (userbot, боты) до первого открытия браузера
     while True:
-        if CONFIG.vk_sales_enabled and not STATUS.halted and in_working_hours():
+        with db.session() as conn:
+            paused = vk_browser.pause_until(conn) is not None
+        if paused:
+            _save_health("paused")
+        if STATUS.halted and STATUS.auto_resume and not paused:
+            logger.info("VK: пауза после проверки кончилась — пробую снова")
+            STATUS.halted = None
+            STATUS.auto_resume = False
+        if CONFIG.vk_sales_enabled and not STATUS.halted and not paused and in_working_hours():
             try:
                 await poll_once(hooks)
             except Exception as exc:
-                STATUS.last_error = str(exc)[:300]
-                logger.exception("VK: тик поллера упал")
-        await asyncio.sleep(CONFIG.vk_sales_poll_seconds + random.uniform(0, 30))
+                from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+                if isinstance(exc, (PlaywrightTimeoutError, MessengerNotReady)):
+                    STATUS.last_error = ("VK: таймаут загрузки страницы" if isinstance(exc, PlaywrightTimeoutError)
+                                         else str(exc))
+                    _save_health("timeout" if isinstance(exc, PlaywrightTimeoutError) else "not_ready")
+                    logger.warning("%s; повтор на следующем тике", STATUS.last_error)
+                else:
+                    STATUS.last_error = f"VK: ошибка опроса ({type(exc).__name__})"
+                    _save_health("error")
+                    logger.exception("VK: тик поллера упал")
+        event = _wake_event()
+        try:
+            await asyncio.wait_for(event.wait(), CONFIG.vk_sales_poll_seconds + random.uniform(0, 30))
+        except asyncio.TimeoutError:
+            pass
+        event.clear()

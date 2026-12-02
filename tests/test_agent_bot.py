@@ -7,33 +7,6 @@ import db
 from config import CONFIG
 
 
-class _Block:
-    def __init__(self, type, **kw):
-        self.type = type
-        self.__dict__.update(kw)
-
-
-class _Response:
-    def __init__(self, content, stop_reason):
-        self.content = content
-        self.stop_reason = stop_reason
-
-
-class _FakeMessages:
-    def __init__(self, script):
-        self.script = list(script)
-        self.calls = []
-
-    async def create(self, **kwargs):
-        self.calls.append(kwargs)
-        return self.script.pop(0)
-
-
-class _FakeClient:
-    def __init__(self, script):
-        self.messages = _FakeMessages(script)
-
-
 class _FakeBot:
     def __init__(self):
         self.sent = []
@@ -70,18 +43,19 @@ def test_tools_list_sources_and_stats(tmp_path, monkeypatch):
 def test_answer_runs_tool_loop(tmp_path, monkeypatch):
     _setup_db(tmp_path, monkeypatch)
     script = [
-        _Response([_Block("tool_use", id="t1", name="get_stats", input={})], "tool_use"),
-        _Response([_Block("text", text="Новых кандидатов: 1")], "end_turn"),
+        {"response": {"kind": "tools", "calls": [{"id": "t1", "name": "get_stats", "arguments": {}}]}},
+        {"response": {"kind": "final", "text": "Новых кандидатов: 1"}},
     ]
-    fake = _FakeClient(script)
-    monkeypatch.setattr(agent_bot, "_client", fake)
-
+    calls = []
+    async def fake_call(system, payload, schema, **kwargs):
+        calls.append(json.loads(payload))
+        return script.pop(0)
+    monkeypatch.setattr(agent_bot.codex_cli, "acall_json", fake_call)
     reply = asyncio.run(agent_bot.answer(_FakeBot(), 42, "сколько лидов?"))
-
     assert reply == "Новых кандидатов: 1"
-    second_call = fake.messages.calls[1]["messages"]
-    assert second_call[-1]["content"][0]["type"] == "tool_result"
-    assert '"new": 1' in second_call[-1]["content"][0]["content"]
+    result = calls[1]["turn_items"][-1]
+    assert result["type"] == "application_tool_result" and result["call_id"] == "t1"
+    assert '"new": 1' in result["content"]
     with db.session() as conn:
         history = db.load_agent_history(conn, 42, 10)
     assert [m["role"] for m in history] == ["user", "assistant"]

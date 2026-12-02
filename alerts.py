@@ -1,6 +1,6 @@
 """Предупреждения оператору о сбое ИИ.
 
-Когда Anthropic не отвечает (кончились деньги, неверный ключ, перегрузка), продающий бот
+Когда ИИ не отвечает (сеть, авторизация, лимит подписки), продающий бот
 не должен слать живым людям шаблонные ответы вместо нормальных — он молчит, а операторы
 получают сообщение в ТГ-агенте (не чаще раза в час). Когда ИИ снова заработал — второе
 сообщение. Тех, кто писал во время сбоя, бот догоняет сам (main.retry_missed_replies): список
@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import datetime, timedelta, timezone
@@ -33,10 +34,12 @@ _missed: list[str] = []  # кто писал во время сбоя (@username
 MISSED_KEY = "llm_missed_leads"
 UNDELIVERED_KEY = "undelivered_alerts"
 UNDELIVERED_MAX = 20
+OPERATOR_SEND_TIMEOUT = 45
+DELIVERY_RETRY_SECONDS = 300
 
 
 def llm_configured() -> bool:
-    """Без ключа вовсе — это не сбой, а осознанный режим эвристик: тогда не молчим."""
+    """Настроен ли backend; Codex не требует API-ключа и не деградирует в эвристики."""
     return llm.available()
 
 
@@ -45,15 +48,23 @@ def run_llm_step(fn, *args):
     Возвращает (результат, ИИ_упал)."""
     llm.reset_thread_state()  # поток из пула мог остаться со сбоем от чужого вызова
     result = fn(*args)
-    return result, llm.thread_call_failed()
+    return result, llm.failure_is_outage()
+
+
+async def arun_llm_step(fn, *args, async_fn):
+    """Run the async business step in its owning task, preserving error context."""
+    llm.reset_thread_state()
+    result = await async_fn(*args)
+    return result, llm.failure_is_outage()
 
 
 async def _send_to_operators(text: str) -> bool:
     sent = False
     if CONFIG.agent_bot_token and CONFIG.agent_allowed_ids:
         from aiogram import Bot
+        from telegram_transport import TelegramSession
 
-        bot = Bot(token=CONFIG.agent_bot_token)
+        bot = Bot(token=CONFIG.agent_bot_token, session=TelegramSession())
         try:
             for chat_id in CONFIG.agent_allowed_ids:
                 try:
@@ -76,11 +87,12 @@ async def send_to_operator_chat(userbot, text: str):
     """OPERATOR_CHAT числом Telethon находит, только если этот чат уже попадался аккаунту в текущем
     запуске (StringSession не хранит кэш). Не нашёл — подгружаем список диалогов и пробуем ещё раз."""
     target = int(CONFIG.operator_chat) if str(CONFIG.operator_chat).lstrip("-").isdigit() else CONFIG.operator_chat
-    try:
-        return await userbot.send_message(target, text)
-    except ValueError:
-        await userbot.get_dialogs()
-        return await userbot.send_message(target, text)
+    async with asyncio.timeout(OPERATOR_SEND_TIMEOUT):
+        try:
+            return await userbot.send_message(target, text)
+        except ValueError:
+            await userbot.get_dialogs()
+            return await userbot.send_message(target, text)
 
 
 async def notify_operators(text: str) -> None:
@@ -109,6 +121,18 @@ async def resend_undelivered() -> int:
         current = json.loads(db.get_meta(conn, UNDELIVERED_KEY) or "[]")
         db.set_meta(conn, UNDELIVERED_KEY, json.dumps(current[delivered:], ensure_ascii=False))
     return delivered
+
+
+async def delivery_worker() -> None:
+    """Operator alerts recover independently of slow customer/reminder operations."""
+    while True:
+        try:
+            delivered = await resend_undelivered()
+            if delivered:
+                logger.info("alert retry delivered=%s", delivered)
+        except Exception:
+            logger.exception("alert retry failed; saved queue retained")
+        await asyncio.sleep(DELIVERY_RETRY_SECONDS)
 
 
 def missed_leads() -> list[dict]:
@@ -142,13 +166,23 @@ async def report_llm_outage(who: str, lead_id: int | None = None) -> None:
     if _last_alert_at is not None and now - _last_alert_at < ALERT_EVERY:
         return
     _last_alert_at = now
-    logger.error("LLM outage, sales bot is silent: %s", llm.last_error)
+    logger.error("LLM outage, sales bot is silent: %s", llm.describe_last_error())
     await notify_operators(
         f"⚠️ ИИ недоступен: {llm.describe_last_error()}.\n\n"
         "Продающий бот сейчас НЕ отвечает людям, чтобы не слать им шаблонные ответы. "
         f"Без ответа пока: {', '.join(_missed)}.\n\n"
         "Когда ИИ заработает, бот сам ответит им и я напишу. Следующее напоминание — не раньше чем через час."
     )
+
+
+async def report_llm_unanswered(who: str, lead_id: int, api_failed: bool) -> None:
+    """ИИ не дал годного ответа. Сбой API — тревога оператору. API ответил, но криво (битый JSON
+    и после повтора) — ИИ работает, оператора не дёргаем: тихо ставим лида в очередь, ответим через несколько минут."""
+    if api_failed:
+        await report_llm_outage(who, lead_id)
+        return
+    remember_missed(lead_id, who)
+    logger.warning("LLM answered with unusable JSON, retry later: %s (lead_id=%s)", who, lead_id)
 
 
 async def report_llm_ok() -> None:

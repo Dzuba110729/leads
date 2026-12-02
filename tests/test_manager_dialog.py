@@ -1,4 +1,5 @@
 import asyncio
+import pytest
 from types import SimpleNamespace
 
 import agent_menu
@@ -6,6 +7,21 @@ import db
 import main
 import runtime
 from config import CONFIG
+
+
+@pytest.fixture(autouse=True)
+def async_business_fakes(monkeypatch):
+    # These business scenarios supply synchronous fakes below. Expose the same fakes
+    # through the async application seam; adapter/concurrency tests use real async code.
+    def bridge(module, name):
+        async def invoke(*args, **kwargs):
+            return getattr(module, name)(*args, **kwargs)
+        return invoke
+    for module, names in ((main.guard, ("check",)),
+                          (main.pipeline, ("score_message", "generate_touch", "generate_closing",
+                                           "generate_trust_reply", "extract_order"))):
+        for name in names:
+            monkeypatch.setattr(module, "a" + name, bridge(module, name))
 
 
 class _Event:
@@ -660,7 +676,7 @@ def test_userbot_reconnects_after_network_failures(tmp_path, monkeypatch):
         await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(run())
-    assert client.starts == 3 and client.disconnects == 2
+    assert client.starts == 3 and client.disconnects == 3  # cancellation also closes the live connection
 
 
 def test_profile_name_cleanup():
@@ -732,3 +748,60 @@ def test_silent_on_name_question_still_handed_off(tmp_path, monkeypatch):
     with db.session(db_path) as conn:
         assert db.get_order(conn, order["id"])["contact"] == "+7 999 000-00-00"
     assert sent and "+7 999 000-00-00" in sent[0]
+
+
+def test_greeting_from_new_lead_gets_greeting_back(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch)
+    _patch_llm(monkeypatch)
+    monkeypatch.setattr(main.pipeline, "score_message", lambda ctx: pipeline.ScoreResult(
+        score=0, band="cold", reasoning="приветствие", source="llm", greeting=True))
+    chat = SimpleNamespace(id=714, username="nat", bot=False, is_self=False)
+    first = _Event(chat, "Здравствуйте", msg_id=1)
+    asyncio.run(main.handle_incoming(first, source="dm"))
+    assert first.replies == [pipeline.GREETING_REPLY_TEXT]
+    second = _Event(chat, "Добрый день", msg_id=2)
+    asyncio.run(main.handle_incoming(second, source="dm"))
+    assert second.replies == []
+
+
+def test_cold_spam_is_still_ignored(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch)
+    _patch_llm(monkeypatch)
+    monkeypatch.setattr(main.pipeline, "score_message", lambda ctx: pipeline.ScoreResult(
+        score=0, band="cold", reasoning="реклама", source="llm"))
+    event = _Event(SimpleNamespace(id=715, username="ad", bot=False, is_self=False), "Продам гараж")
+    asyncio.run(main.handle_incoming(event, source="dm"))
+    assert event.replies == []
+
+
+def test_better_write_to_call_offer_hands_off_without_phone(tmp_path, monkeypatch):
+    """Случай Надежды (2026-10-24): на «удобно, если он позвонит?» — «Лучше писать». Это согласие
+    без звонка: заявка и карточка сразу, номер не спрашиваем."""
+    import pipeline
+    db_path = _setup(tmp_path, monkeypatch)
+    _patch_hot(monkeypatch, 60)
+    monkeypatch.setattr(pipeline, "extract_order", lambda text: SimpleNamespace(
+        tariff_name="Ученический", price=None, department="приёмная_комиссия", needs_estimator=False,
+        summary="8 класс, ОГЭ"))
+    offer = ("Специалист может подобрать план именно под 8 класс и подготовку к ОГЭ — "
+             "удобно будет, если он позвонит?")
+    assert pipeline.accepted_specialist_offer(f"бот: {offer}", "Лучше писать")
+    assert not pipeline.accepted_specialist_offer(f"бот: {offer}", "нет, не звоните")
+    with db.session(db_path) as conn:
+        lead = db.get_or_create_lead(conn, tg_id=731, username=None)
+        db.append_dialog_context(conn, lead["id"], "бот", offer)
+    chat = SimpleNamespace(id=731, username=None, first_name="Надежда", bot=False, is_self=False)
+    event = _Event(chat, "Лучше писать")
+    asyncio.run(main.handle_incoming(event, source="dm"))
+    assert event.replies == [pipeline.CONTACT_THANKS_TEXT]
+    with db.session(db_path) as conn:
+        order = conn.execute("SELECT * FROM orders").fetchone()
+        assert "только переписка" in order["contact"]
+    assert _lead(db_path, 731)["manual_mode"] == 1
+
+
+def test_band_follows_score_not_llm_label(monkeypatch):
+    import llm
+    import pipeline
+    monkeypatch.setattr(llm, "call_json", lambda *a, **k: {"score": 82, "band": "hot", "reasoning": "L5"})
+    assert pipeline.score_message("лид: Лучше писать").band == "very_hot"

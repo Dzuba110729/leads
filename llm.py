@@ -1,114 +1,106 @@
-"""Тонкая обёртка над Anthropic Messages API с фолбэком при отсутствии ключа."""
+"""Sales LLM facade: Codex CLI through the ChatGPT subscription only.
+
+Availability means configured, not a successful connectivity check: a broken CLI
+must defer a reply rather than silently enable heuristics. Errors stay task-local.
+"""
 from __future__ import annotations
 
-import json
-import logging
-import threading
+from contextvars import ContextVar
+from dataclasses import dataclass
 
+import codex_cli
 from config import CONFIG
 
-logger = logging.getLogger(__name__)
 
-_client = None
+@dataclass(frozen=True)
+class StepError:
+    code: str
+    message: str
+    outage: bool = True
 
-# Текст последней ошибки API (None — последний вызов прошёл): для понятного отчёта оператору
-last_error: str | None = None
-# То же, но для текущего потока: вызовы идут из asyncio.to_thread параллельно (продающий бот,
-# ловец), и чужой сбой/успех не должен влиять на решение «ответил ли ИИ на МОЙ вызов»
-_local = threading.local()
+
+_error: ContextVar[StepError | None] = ContextVar("sales_llm_error", default=None)
+_UNUSABLE = {"invalid_json", "refusal", "incomplete", "empty"}
+
+
+def last_call_error() -> StepError | None:
+    return _error.get()
+
+
+def restore_error(error: StepError | None) -> None:
+    """Explicit worker → owning async task transfer; never consult shared state."""
+    _error.set(error)
 
 
 def thread_call_failed() -> bool:
-    """Упал ли последний вызов ИИ в этом потоке (при заданном ключе)."""
-    return available() and getattr(_local, "error", None) is not None
+    return _error.get() is not None
+
+
+def failure_is_outage() -> bool:
+    err = _error.get()
+    return bool(err and err.outage)
 
 
 def describe_last_error() -> str:
-    if not last_error:
-        return "ИИ не ответил"
-    if "credit balance is too low" in last_error:
-        return "на счёте Anthropic закончились деньги — пополните баланс в console.anthropic.com → Billing"
-    if "authentication" in last_error.lower() or "api key" in last_error.lower():
-        return "ключ Anthropic не подходит — проверьте ANTHROPIC_API_KEY"
-    if "overloaded" in last_error.lower() or "rate" in last_error.lower():
-        return "Anthropic перегружен или превышен лимит запросов — повторите позже"
-    return f"ошибка ИИ: {last_error[:200]}"
-
-
-def _remember(exc: Exception) -> None:
-    """Сбоем ИИ считаем только ошибки API/сети. Кривой JSON в ответе — ИИ работает, просто ответил не так."""
-    import anthropic
-
-    if not isinstance(exc, anthropic.APIError):
-        _succeeded()
-        return
-    global last_error
-    last_error = str(exc)
-    _local.error = last_error
+    err = _error.get()
+    return err.message if err else "ИИ не ответил"
 
 
 def reset_thread_state() -> None:
-    _local.error = None
-
-
-def _succeeded() -> None:
-    global last_error
-    last_error = None
-    _local.error = None
+    _error.set(None)
+    codex_cli.reset_thread_state()
 
 
 def available() -> bool:
-    return bool(CONFIG.llm_api_key)
+    # A selected but broken/unsupported backend must defer replies, never enable heuristics.
+    return True
 
 
-def _get_client():
-    global _client
-    if _client is None:
-        import anthropic
+def _codex_ready(schema=None) -> bool:
+    reset_thread_state()
+    if CONFIG.llm_backend != "codex_cli":
+        _error.set(StepError("config", "Неизвестный LLM_BACKEND; ИИ не вызван"))
+        return False
+    if schema is False:
+        _error.set(StepError("schema", "Для JSON-вызова Codex нужна явная схема"))
+        return False
+    return True
 
-        _client = anthropic.Anthropic(api_key=CONFIG.llm_api_key)
-    return _client
+
+def _codex_result(result):
+    err = codex_cli.last_call_error()
+    _error.set(StepError(err.code, codex_cli.describe_last_error(), err.code not in _UNUSABLE) if err else None)
+    return result
 
 
-def call_json(system_prompt: str, user_message: str, max_tokens: int = 1024, model: str | None = None) -> dict | None:
-    """Вызывает LLM, ожидает JSON-ответ. Возвращает None при отсутствии ключа или ошибке."""
-    if not available():
+def call_json(system_prompt: str, user_message: str, max_tokens: int = 1024,
+              model: str | None = None, *, schema: dict | None = None) -> dict | None:
+    if not _codex_ready(schema if schema is not None else False):
         return None
-    try:
-        client = _get_client()
-        resp = client.messages.create(
-            model=model or CONFIG.llm_model,
-            max_tokens=max_tokens,
-            system=system_prompt,
-            messages=[{"role": "user", "content": user_message}],
-        )
-        text = "".join(block.text for block in resp.content if block.type == "text").strip()
-        if text.startswith("```"):
-            text = text.strip("`")
-            if text.startswith("json"):
-                text = text[4:]
-        _succeeded()
-        return json.loads(text)
-    except Exception as exc:
-        _remember(exc)
-        logger.exception("llm.call_json failed, falling back to heuristics")
-        return None
+    # Call-site compatibility: token limits/model aliases cannot override subscription settings.
+    return _codex_result(codex_cli.call_json(system_prompt, user_message, schema,
+                                            model=CONFIG.codex_model, priority="live"))
 
 
-def call_text(system_prompt: str, user_message: str, max_tokens: int = 1024, model: str | None = None) -> str | None:
-    if not available():
+def call_text(system_prompt: str, user_message: str, max_tokens: int = 1024,
+              model: str | None = None) -> str | None:
+    if not _codex_ready():
         return None
-    try:
-        client = _get_client()
-        resp = client.messages.create(
-            model=model or CONFIG.llm_model,
-            max_tokens=max_tokens,
-            system=system_prompt,
-            messages=[{"role": "user", "content": user_message}],
-        )
-        _succeeded()
-        return "".join(block.text for block in resp.content if block.type == "text").strip()
-    except Exception as exc:
-        _remember(exc)
-        logger.exception("llm.call_text failed, falling back to templates")
+    return _codex_result(codex_cli.call_text(system_prompt, user_message,
+                                            model=CONFIG.codex_model, priority="live"))
+
+
+async def acall_json(system_prompt: str, user_message: str, max_tokens: int = 1024,
+                     model: str | None = None, *, schema: dict | None = None) -> dict | None:
+    if not _codex_ready(schema if schema is not None else False):
         return None
+    return _codex_result(await codex_cli.acall_json(system_prompt, user_message, schema,
+                                                   model=CONFIG.codex_model, priority="live"))
+
+
+async def acall_text(system_prompt: str, user_message: str, max_tokens: int = 1024,
+                     model: str | None = None) -> str | None:
+    if not _codex_ready():
+        return None
+    return _codex_result(await codex_cli.acall_text(system_prompt, user_message,
+                                                   model=CONFIG.codex_model, priority="live"))

@@ -7,6 +7,9 @@
 from __future__ import annotations
 
 import logging
+import os
+import tempfile
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -20,6 +23,24 @@ SCOPES = [
     "https://www.googleapis.com/auth/documents",
     "https://www.googleapis.com/auth/drive.file",
 ]
+_credentials_lock = threading.RLock()
+
+
+def save_credentials(creds) -> None:
+    """Atomically replace the private token, including after a refresh."""
+    path = Path(CONFIG.google_oauth_token_file)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with _credentials_lock:
+        fd, tmp = tempfile.mkstemp(prefix=".google-token-", dir=path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(creds.to_json())
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
 
 
 def available() -> bool:
@@ -34,15 +55,19 @@ def load_credentials():
         from google.auth.transport.requests import Request
         from google.oauth2.credentials import Credentials
 
-        creds = Credentials.from_authorized_user_file(CONFIG.google_oauth_token_file, SCOPES)
-        if creds.expired and creds.refresh_token:
-            from google.auth.exceptions import RefreshError
-
-            try:
-                creds.refresh(Request())
-            except RefreshError as exc:
-                raise RuntimeError("вход в Google истёк или отозван — запустите google_login.py заново") from exc
-            Path(CONFIG.google_oauth_token_file).write_text(creds.to_json(), encoding="utf-8")
+        with _credentials_lock:
+            creds = Credentials.from_authorized_user_file(CONFIG.google_oauth_token_file, SCOPES)
+            if creds.expired and creds.refresh_token:
+                from google.auth.exceptions import RefreshError
+                request = Request()
+                def bounded_request(*args, **kwargs):
+                    kwargs["timeout"] = 30
+                    return request(*args, **kwargs)
+                try:
+                    creds.refresh(bounded_request)
+                except RefreshError as exc:
+                    raise RuntimeError("вход в Google истёк или отозван — запустите google_login.py заново") from exc
+                save_credentials(creds)
         return creds
     if CONFIG.google_service_account_file:
         from google.oauth2 import service_account

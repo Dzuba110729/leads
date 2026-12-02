@@ -8,13 +8,13 @@ def test_heuristic_blocks_known_marker(monkeypatch):
 
 
 def test_legit_question_not_blocked_without_llm(monkeypatch):
-    monkeypatch.setattr("llm.available", lambda: False)
+    monkeypatch.setattr("llm.call_json", lambda *a, **kw: None)
     result = guard.check("Сколько стоит тариф Ученический?")
     assert not result.is_injection
     assert result.source == "fallback_pass"
 
 
 def test_child_related_question_not_blocked_without_llm(monkeypatch):
-    monkeypatch.setattr("llm.available", lambda: False)
+    monkeypatch.setattr("llm.call_json", lambda *a, **kw: None)
     result = guard.check("Ребёнка травят в школе, хотим перейти на дистант")
     assert not result.is_injection

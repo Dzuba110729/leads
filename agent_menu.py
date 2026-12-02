@@ -1,6 +1,6 @@
 """Меню ТГ-агента: постоянные кнопки разделов внизу чата + инлайн-кнопки внутри разделов.
 
-Разделы: Сводка, Лиды, Ловец, Заявки, Система, Помощь. Всё, что не нажатие кнопки, уходит
+Разделы: Сводка, Лиды, Ловец, Заявки, Аналитика, Система, Помощь. Всё, что не нажатие кнопки, уходит
 в свободный диалог с моделью (agent_bot.chat_router). Действия, которые что-то меняют
 (смена статуса заявки, боевой режим, напоминания), всегда идут через подтверждение.
 """
@@ -19,6 +19,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     BotCommand,
+    BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -27,8 +28,11 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
 )
 
+import analytics
+import analytics_xlsx
 import catcher_db
 import db
+import llm
 import gdocs
 import runtime
 import vk_browser
@@ -43,9 +47,10 @@ BTN_SUMMARY = "📊 Сводка"
 BTN_LEADS = "🔥 Лиды"
 BTN_CATCHER = "🎣 Ловец"
 BTN_ORDERS = "📋 Заявки"
+BTN_ANALYTICS = "📈 Аналитика"
 BTN_SYSTEM = "⚙️ Система"
 BTN_HELP = "❓ Помощь"
-MENU_BUTTONS = {BTN_SUMMARY, BTN_LEADS, BTN_CATCHER, BTN_ORDERS, BTN_SYSTEM, BTN_HELP}
+MENU_BUTTONS = {BTN_SUMMARY, BTN_LEADS, BTN_CATCHER, BTN_ORDERS, BTN_ANALYTICS, BTN_SYSTEM, BTN_HELP}
 
 LIST_LIMIT = 10
 DIALOG_LINES_IN_CARD = 8
@@ -54,6 +59,7 @@ DIALOG_LINE_MAX = 300
 BOT_COMMANDS = [
     BotCommand(command="menu", description="Показать меню"),
     BotCommand(command="summary", description="Сводка за сегодня"),
+    BotCommand(command="analytics", description="Аналитика по чатам"),
     BotCommand(command="new", description="Начать разговор заново"),
     BotCommand(command="help", description="Что умеет бот"),
 ]
@@ -64,7 +70,7 @@ def main_keyboard() -> ReplyKeyboardMarkup:
         keyboard=[
             [KeyboardButton(text=BTN_SUMMARY), KeyboardButton(text=BTN_LEADS)],
             [KeyboardButton(text=BTN_CATCHER), KeyboardButton(text=BTN_ORDERS)],
-            [KeyboardButton(text=BTN_SYSTEM), KeyboardButton(text=BTN_HELP)],
+            [KeyboardButton(text=BTN_ANALYTICS), KeyboardButton(text=BTN_SYSTEM), KeyboardButton(text=BTN_HELP)],
         ],
         resize_keyboard=True,
         is_persistent=True,
@@ -539,13 +545,17 @@ def render_candidate(offset: int, note: str = "", only_high: bool = False) -> tu
     if lead_link and lead_link.startswith("http"):
         links.append(_url_btn("👤 Написать в личку", lead_link))
     nav = [_btn("✅ Написал", f"cat:done:{c['id']}:{offset}{mode}")]
+    # VK: бот сам отправит заготовку из вашего аккаунта (vk_messenger.queue_first_message)
+    if vk and CONFIG.vk_sales_enabled and vk_messenger.first_target(c["author_username"]) and c["opener_text"]:
+        nav.insert(0, _btn("🤖 Написать в ВК", f"cat:vksend:{c['id']}:{offset}{mode}"))
     if offset + 1 < total:
         nav.append(_btn("⏭ Дальше", f"cat:cand:{offset + 1}{mode}"))
     back = []
     if offset > 0:
         back.append(_btn("⏮ Назад", f"cat:cand:{offset - 1}{mode}"))
     back.append(_btn("« Ловец", "menu:catcher"))
-    return text, _kb(links, nav, back)
+    return text, _kb(links, nav,
+                     [_btn("❌ Не подходит", f"cat:reject:{c['id']}:{offset}{mode}")], back)
 
 
 def render_doc_menu() -> tuple[str, InlineKeyboardMarkup]:
@@ -559,6 +569,70 @@ def render_doc_menu() -> tuple[str, InlineKeyboardMarkup]:
         [_btn("Все за 7 дней", "cat:mkdoc:all:7"), _btn("Все за 30 дней", "cat:mkdoc:all:30")],
         [_btn("« Ловец", "menu:catcher")],
     )
+
+
+# --- Аналитика --------------------------------------------------------------------------
+
+ANALYTICS_PERIODS = [(7, "7 дней"), (30, "30 дней"), (0, "Всё время")]
+ANALYTICS_PLATFORMS = [("all", "Все"), ("tg", "ТГ"), ("vk", "ВК")]
+
+
+def _pct(x: float) -> str:
+    return f"{x * 100:.0f}%"
+
+
+def analytics_report(days: int, plat: str) -> analytics.Report:
+    since, until = analytics.period_bounds(days or None)
+    with db.session() as conn:
+        return analytics.compute(conn, since, until, None if plat == "all" else plat)
+
+
+def render_analytics(days: int = 30, plat: str = "all", note: str = "") -> tuple[str, InlineKeyboardMarkup]:
+    r = analytics_report(days, plat)
+    t = r.totals["all"]
+    lines = ["<b>📈 Аналитика по чатам</b>", f"{_e(r.period_label())}\n"]
+    lines += [f"Чатов подключено: {t.enabled_chats} (всего в списке: {t.chats})",
+              f"Чатов с диалогами за период: {t.chats_with_dialogs}"]
+    if t.started == 0:
+        lines.append("За этот период диалогов не начато.")
+    else:
+        lines += [
+            f"Начато диалогов: {t.started}",
+            f"Ответили: {t.replied} ({_pct(t.reply_rate)})",
+            f"Лидов (заказ с контактом): {t.leads} ({_pct(t.lead_rate)})",
+        ]
+        if plat == "all":
+            for key, label in (("tg", "ТГ"), ("vk", "ВК")):
+                x = r.totals[key]
+                lines.append(f"· {label}: {x.started} → {x.replied} → {x.leads}")
+        best = [c for c in r.chats if c.leads][:5]
+        if best:
+            lines.append("\n<b>🏆 Больше всего лидов</b>")
+            lines += [f"{c.leads} из {c.started} · {_e(catcher_db.source_label({'title': c.title, 'url': c.url}))}" for c in best]
+        dead = sorted((c for c in r.chats if c.leads == 0 and c.started >= 3), key=lambda c: -c.started)[:5]
+        if dead:
+            lines.append("\n<b>💤 Много диалогов, лидов нет</b>")
+            lines += [f"{c.started} диал., ответили {c.replied} · {_e(catcher_db.source_label({'title': c.title, 'url': c.url}))}" for c in dead]
+    if note:
+        lines.append(f"\n{note}")
+
+    def mark(active: bool, text: str) -> str:
+        return f"✓ {text}" if active else text
+
+    rows = [
+        [_btn(mark(d == days, name), f"an:v:{d}:{plat}") for d, name in ANALYTICS_PERIODS],
+        [_btn(mark(p == plat, name), f"an:v:{days}:{p}") for p, name in ANALYTICS_PLATFORMS],
+    ]
+    rows.append([_btn("📥 Скачать таблицу", f"an:xls:{days}:{plat}")])
+    import analytics_google
+    google = analytics_google.state()
+    if google.get("url"):
+        rows.append([_url_btn("🌐 Аналитика в Google — всё время и месяц", google["url"])])
+        if google.get("last_success_at"):
+            lines.append(f"\nGoogle-таблица обновлена: {_fmt_dt(google['last_success_at'])}")
+        if google.get("phase") == "error":
+            lines.append("⚠️ Последнее обновление Google не завершилось; сохранена предыдущая версия.")
+    return "\n".join(lines), _kb(*rows)
 
 
 # --- Заявки -----------------------------------------------------------------------------
@@ -647,7 +721,11 @@ def system_status() -> dict:
         "userbot_connected": bool(userbot is not None and userbot.is_connected()),
         "userbot_configured": bool(CONFIG.tg_api_id and CONFIG.tg_api_hash),
         "cashier_bot": runtime.cashier_bot_enabled,
-        "llm": bool(CONFIG.llm_api_key),
+        "llm": CONFIG.llm_backend == "codex_cli",
+        "llm_provider": "Codex CLI · подписка" if CONFIG.llm_backend == "codex_cli" else "неизвестный backend",
+        "agent_llm": CONFIG.agent_llm_backend == "codex_cli",
+        "agent_llm_provider": {"codex_cli": "Codex CLI · подписка"}.get(
+            CONFIG.agent_llm_backend, "неизвестный backend"),
         "google_docs": gdocs.available(),
         "catcher_tg": bool(CONFIG.catcher_tg_string_session),
         # VK читается через API по токену или браузером после vk_browser_login.py
@@ -668,9 +746,16 @@ def _vk_sales_line(s: dict) -> str:
     st = s["vk_sales"]
     if not s["vk_sales_enabled"]:
         return "⚪ Диалоги в VK: выкл (VK_SALES_ENABLED=0 в .env)"
+    with db.session() as conn:
+        until = vk_browser.pause_until(conn)
+    if until:
+        return (f"⛔ Диалоги в VK на паузе до {vk_browser.msk(until)} МСК: VK запросил проверку. "
+                "Ожидающие сообщения сохранены.")
     if st.halted:
         return f"⛔ Диалоги в VK ОСТАНОВЛЕНЫ: {_e(st.halted)}"
-    line = f"✅ Диалоги в VK: опрос {_fmt_dt(st.last_poll_at) if st.last_poll_at else 'ещё не было'}"
+    mark = "⚠️" if st.last_error or not st.last_ok_at else "✅"
+    line = f"{mark} Диалоги в VK: попытка опроса {_fmt_dt(st.last_poll_at) if st.last_poll_at else 'ещё не было'}"
+    line += f", успешный опрос {_fmt_dt(st.last_ok_at) if st.last_ok_at else 'ещё не подтверждён'}"
     line += f", лидов в белом списке: {st.dialogs}"
     if st.skipped_busy:
         line += f", пропущено тиков (браузер занят ловцом): {st.skipped_busy}"
@@ -692,7 +777,8 @@ def render_system(note: str = "") -> tuple[str, InlineKeyboardMarkup]:
         "<b>⚙️ Состояние системы</b>\n",
         userbot,
         f"{ok(s['cashier_bot'])} Бот передачи заявок",
-        f"{ok(s['llm'])} ИИ (Claude)",
+        f"{ok(s['llm'])} ИИ продавца ({s['llm_provider']})",
+        f"{ok(s['agent_llm'])} ИИ агента ({s['agent_llm_provider']})",
         f"{ok(s['google_docs'])} Google Docs",
         f"{ok(s['catcher_tg'])} Ловец: Telegram · {ok(s['vk'])} VK",
         _vk_sales_line(s),
@@ -755,6 +841,7 @@ HELP_TEXT = (
     "• <b>🔥 Лиды</b> — горячие, последние диалоги, заблокированные; карточка человека с перепиской\n"
     "• <b>🎣 Ловец</b> — обойти чаты (можно сразу с Google-документом), разобрать кандидатов, добавить чат\n"
     "• <b>📋 Заявки</b> — заявки по этапам, перевод на следующий этап\n"
+    "• <b>📈 Аналитика</b> — начато → ответили → лиды по чатам, таблица Excel файлом\n"
     "• <b>⚙️ Система</b> — всё ли работает, боевой режим, напоминания\n\n"
     "А ещё можно просто писать обычным текстом, например:\n"
     "— кто сегодня самый горячий?\n"
@@ -818,8 +905,9 @@ async def cmd_help(message: Message) -> None:
 async def cmd_new(message: Message) -> None:
     if not await _guard(message):
         return
-    with db.session() as conn:
-        db.clear_agent_history(conn, message.chat.id)
+    from agent_bot import reset_history
+
+    await reset_history(message.chat.id)
     await message.answer("Начали разговор заново — прошлые вопросы я забыл.", reply_markup=main_keyboard())
 
 
@@ -852,6 +940,13 @@ async def btn_orders(message: Message) -> None:
 async def btn_system(message: Message) -> None:
     if await _guard(message):
         await _show(message, render_system())
+
+
+@router.message(Command("analytics"))
+@router.message(F.text == BTN_ANALYTICS)
+async def btn_analytics(message: Message) -> None:
+    if await _guard(message):
+        await _show(message, await asyncio.to_thread(render_analytics))
 
 
 MENU_VIEWS = {
@@ -1032,6 +1127,34 @@ async def cb_cat_done(cb: CallbackQuery) -> None:
     await _show(cb, render_candidate(int(parts[3]), note="✅ Отметил, что вы написали.", only_high=parts[-1] == "h"))
 
 
+@router.callback_query(F.data.startswith("cat:vksend:"))
+async def cb_cat_vksend(cb: CallbackQuery) -> None:
+    if not await _guard(cb):
+        return
+    parts = cb.data.split(":")  # cat:vksend:<id>:<offset>[:h]
+    try:
+        who = vk_messenger.queue_first_message(int(parts[2]))
+    except RuntimeError as exc:
+        await cb.answer(f"Не получилось: {exc}", show_alert=True)
+        return
+    note = (f"🤖 Пишу в VK: {_e(who)}. Сообщение уйдёт в ближайшие минуты "
+            f"(в рабочие часы {_e(CONFIG.vk_sales_hours)} МСК), результат пришлю отдельно.")
+    await _show(cb, render_candidate(int(parts[3]), note=note, only_high=parts[-1] == "h"))
+
+
+@router.callback_query(F.data.startswith("cat:reject:"))
+async def cb_cat_reject(cb: CallbackQuery) -> None:
+    if not await _guard(cb):
+        return
+    parts = cb.data.split(":")
+    with db.session() as conn:
+        catcher_db.migrate(conn)
+        catcher_db.reject_candidate(conn, int(parts[2]), cb.from_user.id)
+    await _show(cb, render_candidate(
+        int(parts[3]), note="❌ Убрал кандидата. Сохранил сообщение как пример неподходящего обращения.",
+        only_high=parts[-1] == "h"))
+
+
 @router.callback_query(F.data == "cat:doc")
 async def cb_cat_doc(cb: CallbackQuery) -> None:
     if await _guard(cb):
@@ -1053,6 +1176,30 @@ async def cb_cat_mkdoc(cb: CallbackQuery) -> None:
         logger.exception("agent menu: export failed")
         text = f"Документ собрать не удалось: {_e(exc)}"
     await cb.message.edit_text(text, parse_mode="HTML", reply_markup=_kb([_btn("« Ловец", "menu:catcher")]))
+
+
+@router.callback_query(F.data.startswith("an:v:"))
+async def cb_an_view(cb: CallbackQuery) -> None:
+    if await _guard(cb):
+        _, _, days, plat = cb.data.split(":")
+        await _show(cb, await asyncio.to_thread(render_analytics, int(days), plat))
+
+
+@router.callback_query(F.data.startswith("an:xls:"))
+async def cb_an_xlsx(cb: CallbackQuery) -> None:
+    if not await _guard(cb):
+        return
+    _, _, days, plat = cb.data.split(":")
+    await cb.answer("Собираю таблицу…")
+    try:
+        report = await asyncio.to_thread(analytics_report, int(days), plat)
+        data = await asyncio.to_thread(analytics_xlsx.build_workbook, report)
+    except Exception as exc:
+        logger.exception("agent menu: analytics xlsx failed")
+        await cb.message.answer(f"Таблицу собрать не удалось: {_e(str(exc)[:300])}")
+        return
+    name = f"analytics_{analytics.today_msk():%Y-%m-%d}_{plat}_{days or 'all'}.xlsx"
+    await cb.message.answer_document(BufferedInputFile(data, filename=name), caption=f"📈 Аналитика по чатам, {report.period_label()}")
 
 
 @router.callback_query(F.data.startswith("ord:list:"))

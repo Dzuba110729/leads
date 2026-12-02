@@ -98,7 +98,9 @@ async def handle_handoff(callback: CallbackQuery, bot: Bot) -> None:
 
 
 def build_bot() -> Bot:
-    return Bot(token=CONFIG.bot_token)
+    from telegram_transport import TelegramSession
+
+    return Bot(token=CONFIG.bot_token, session=TelegramSession())
 
 
 async def notify_status_change(bot: Bot, tg_id: int, text: str) -> None:

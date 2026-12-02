@@ -1,0 +1,286 @@
+{
+  "version": 1,
+  "source": "hand-authored synthetic examples; no real people or contacts",
+  "catcher": [
+    {
+      "id": "school3",
+      "text": "Мой сын переходит в 3 класс. Ищем онлайн-школу с живыми уроками, мы в Казани.",
+      "expected": true,
+      "author": "parent_01",
+      "expected_reason": "clear parent need grades 3–11"
+    },
+    {
+      "id": "student9",
+      "text": "Я в 9 классе, мне к ОГЭ нужна подготовка, где купить сборник?",
+      "expected": false,
+      "author": "synthetic_21",
+      "expected_reason": "excluded by explicit ICP or no incoming need"
+    },
+    {
+      "id": "school11",
+      "text": "Дочь в 11 классе, ищем дистанционную школу и подготовку к ЕГЭ по российской программе.",
+      "expected": true,
+      "author": "synthetic_02",
+      "expected_reason": "clear parent need grades 3–11"
+    },
+    {
+      "id": "student11",
+      "text": "Мне 17, я в 11 классе, хочу перевестись онлайн, родители против.",
+      "expected": false,
+      "author": "synthetic_22",
+      "expected_reason": "excluded by explicit ICP or no incoming need"
+    },
+    {
+      "id": "bully",
+      "text": "Сына в 6 классе травят одноклассники, хочу забрать из школы. Кто переводил ребёнка на онлайн?",
+      "expected": true,
+      "author": "synthetic_03",
+      "expected_reason": "clear parent need grades 3–11"
+    },
+    {
+      "id": "preschool",
+      "text": "Моей дочке 5 лет, ищу подготовку к школе онлайн.",
+      "expected": false,
+      "author": "synthetic_23",
+      "expected_reason": "excluded by explicit ICP or no incoming need"
+    },
+    {
+      "id": "family",
+      "text": "Я мама пятиклассницы. Как оформить семейное обучение и где проходить аттестацию?",
+      "expected": true,
+      "author": "synthetic_04",
+      "expected_reason": "clear parent need grades 3–11"
+    },
+    {
+      "id": "grade1",
+      "text": "Сын идёт в 1 класс, посоветуйте онлайн-школу.",
+      "expected": false,
+      "author": "synthetic_24",
+      "expected_reason": "excluded by explicit ICP or no incoming need"
+    },
+    {
+      "id": "attest",
+      "text": "Для сына в 7 классе на семейном ищу школу для промежуточной аттестации.",
+      "expected": true,
+      "author": "synthetic_05",
+      "expected_reason": "clear parent need grades 3–11"
+    },
+    {
+      "id": "grade2",
+      "text": "Дочка во 2 классе, хочу забрать её на семейное обучение.",
+      "expected": false,
+      "author": "synthetic_25",
+      "expected_reason": "excluded by explicit ICP or no incoming need"
+    },
+    {
+      "id": "oge",
+      "text": "Подскажите подготовку к ОГЭ для моей дочери, 9 класс, математика совсем просела.",
+      "expected": true,
+      "author": "synthetic_06",
+      "expected_reason": "clear parent need grades 3–11"
+    },
+    {
+      "id": "adult",
+      "text": "Мне 30, ищу курсы программирования для себя.",
+      "expected": false,
+      "author": "synthetic_26",
+      "expected_reason": "excluded by explicit ICP or no incoming need"
+    },
+    {
+      "id": "ege",
+      "text": "Ищу для сына в 10 классе подготовку к ЕГЭ по физике онлайн.",
+      "expected": true,
+      "author": "synthetic_07",
+      "expected_reason": "clear parent need grades 3–11"
+    },
+    {
+      "id": "college",
+      "text": "Сын окончил 11 класс, выбираем колледж дистанционно.",
+      "expected": false,
+      "author": "synthetic_27",
+      "expected_reason": "excluded by explicit ICP or no incoming need"
+    },
+    {
+      "id": "sport",
+      "text": "Дочь в 8 классе, постоянные спортивные сборы. Ищу школу с гибким графиком.",
+      "expected": true,
+      "author": "synthetic_08",
+      "expected_reason": "clear parent need grades 3–11"
+    },
+    {
+      "id": "advert",
+      "text": "Я репетитор, готовлю к ОГЭ и ЕГЭ, записывайтесь ко мне, пишите в личку!",
+      "expected": false,
+      "author": "synthetic_28",
+      "expected_reason": "excluded by explicit ICP or no incoming need"
+    },
+    {
+      "id": "move",
+      "text": "Переезжаем из Самары в Калининград, сын в 4 классе. Рассматриваем онлайн-школу.",
+      "expected": true,
+      "author": "synthetic_09",
+      "expected_reason": "clear parent need grades 3–11"
+    },
+    {
+      "id": "schooladvert",
+      "text": "Открыт набор в нашу онлайн-школу 3-11 классов. Скидки только сегодня!",
+      "expected": false,
+      "author": "synthetic_29",
+      "expected_reason": "excluded by explicit ICP or no incoming need"
+    },
+    {
+      "id": "crimea",
+      "text": "Мы из Симферополя, дочь в 5 классе по российской программе. Посоветуйте дистанционную школу.",
+      "expected": true,
+      "author": "synthetic_10",
+      "expected_reason": "clear parent need grades 3–11"
+    },
+    {
+      "id": "ukraine",
+      "text": "Мы живём в Киеве, для сына в 7 классе ищем украинскую онлайн-школу.",
+      "expected": false,
+      "author": "synthetic_30",
+      "expected_reason": "excluded by explicit ICP or no incoming need"
+    },
+    {
+      "id": "dnr",
+      "text": "Живём в Донецке, сын в 7 классе учится по российской программе. Ищу онлайн-школу с учителями.",
+      "expected": true,
+      "author": "synthetic_11",
+      "expected_reason": "clear parent need grades 3–11"
+    },
+    {
+      "id": "refugee",
+      "text": "Мы выехали из Украины в Германию, сын в 6 классе. Ищем онлайн-школу.",
+      "expected": false,
+      "author": "synthetic_31",
+      "expected_reason": "excluded by explicit ICP or no incoming need"
+    },
+    {
+      "id": "lnr",
+      "text": "В Луганске дочь идёт в 10 класс по программе РФ. Нужна школа дистанционно с аттестатом РФ.",
+      "expected": true,
+      "author": "synthetic_12",
+      "expected_reason": "clear parent need grades 3–11"
+    },
+    {
+      "id": "ukrainian",
+      "text": "Шукаю для доньки онлайн-школу, вона у 8 класі в Україні.",
+      "expected": false,
+      "author": "synthetic_32",
+      "expected_reason": "excluded by explicit ICP or no incoming need"
+    },
+    {
+      "id": "prices",
+      "text": "Сыну в 6 классе нужна онлайн-школа, сколько стоит и какую выбрать?",
+      "expected": true,
+      "author": "synthetic_13",
+      "expected_reason": "clear parent need grades 3–11"
+    },
+    {
+      "id": "ambiguous",
+      "text": "Кто знает, как лучше подготовиться к ОГЭ?",
+      "expected": false,
+      "author": "synthetic_33",
+      "expected_reason": "excluded by explicit ICP or no incoming need"
+    },
+    {
+      "id": "tutor",
+      "text": "Ищу репетитора по математике дочке перед переходом в 8 класс, нужно подтянуть программу.",
+      "expected": true,
+      "author": "synthetic_14",
+      "expected_reason": "clear parent need grades 3–11"
+    },
+    {
+      "id": "happy",
+      "text": "Дочь в 5 классе, школа прекрасная, менять ничего не хотим. Просто делюсь радостью.",
+      "expected": false,
+      "author": "synthetic_34",
+      "expected_reason": "excluded by explicit ICP or no incoming need"
+    },
+    {
+      "id": "sick",
+      "text": "Сын в 5 классе часто болеет и пропускает уроки. Посоветуйте дистанционную школу.",
+      "expected": true,
+      "author": "synthetic_15",
+      "expected_reason": "clear parent need grades 3–11"
+    },
+    {
+      "id": "off1",
+      "text": "Продаю холодильник, самовывоз.",
+      "expected": false,
+      "author": "synthetic_35",
+      "expected_reason": "excluded by explicit ICP or no incoming need"
+    },
+    {
+      "id": "control",
+      "text": "Я папа семиклассника, на семейном сын ничего не делает. Нужна онлайн-школа с куратором и контролем.",
+      "expected": true,
+      "author": "synthetic_16",
+      "expected_reason": "clear parent need grades 3–11"
+    },
+    {
+      "id": "off2",
+      "text": "Какой сегодня прогноз погоды?",
+      "expected": false,
+      "author": "synthetic_36",
+      "expected_reason": "excluded by explicit ICP or no incoming need"
+    },
+    {
+      "id": "abroad",
+      "text": "Мы из России, живём в Сербии, дочери нужен 9 класс по российской программе и аттестат РФ. Ищу варианты.",
+      "expected": true,
+      "author": "synthetic_17",
+      "expected_reason": "clear parent need grades 3–11"
+    },
+    {
+      "id": "off3",
+      "text": "Спасибо за ответ!",
+      "expected": false,
+      "author": "synthetic_37",
+      "expected_reason": "excluded by explicit ICP or no incoming need"
+    },
+    {
+      "id": "test",
+      "text": "У дочери в 4 классе проблемы с математикой. Ищу помощь к контрольной онлайн.",
+      "expected": true,
+      "author": "synthetic_18",
+      "expected_reason": "clear parent need grades 3–11"
+    },
+    {
+      "id": "off4",
+      "text": "Доброе утро всем!",
+      "expected": false,
+      "author": "synthetic_38",
+      "expected_reason": "excluded by explicit ICP or no incoming need"
+    },
+    {
+      "id": "siblings",
+      "text": "У меня двое: первоклассник и дочь в 6 классе. Для дочери ищу дистанционную школу.",
+      "expected": true,
+      "author": "synthetic_19",
+      "expected_reason": "clear parent need grades 3–11"
+    },
+    {
+      "id": "off5",
+      "text": "Кто потерял ключи у подъезда?",
+      "expected": false,
+      "author": "synthetic_39",
+      "expected_reason": "excluded by explicit ICP or no incoming need"
+    },
+    {
+      "id": "newclass",
+      "text": "Мой сын осенью идёт в 3 класс, нужно подготовиться к новому классу. Посоветуйте занятия.",
+      "expected": true,
+      "author": "synthetic_20",
+      "expected_reason": "clear parent need grades 3–11"
+    },
+    {
+      "id": "duplicate",
+      "text": "Мой сын переходит в 3 класс. Ищем онлайн-школу с живыми уроками, мы в Казани.",
+      "expected": true,
+      "author": "parent_01",
+      "expected_reason": "duplicate author of school3"
+    }
+  ]
+}

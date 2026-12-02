@@ -18,16 +18,29 @@ from telethon.tl.types import InputPeerChannel, InputPeerChat
 
 import catcher_db
 from config import CONFIG
+from telegram_transport import client_options
 
 logger = logging.getLogger(__name__)
+
+CONNECT_ATTEMPTS = 3
+CONNECT_RETRY_PAUSE = 15
+CONNECT_TIMEOUT = 35
+FETCH_TIMEOUT = 180
+CLEANUP_TIMEOUT = 10
+
+
+class SourceFetchTimeout(RuntimeError):
+    """One slow source exhausted its budget; other sources can still be read."""
 
 
 def _build_client() -> TelegramClient:
     if CONFIG.catcher_tg_string_session:
         return TelegramClient(
-            StringSession(CONFIG.catcher_tg_string_session), CONFIG.catcher_tg_api_id, CONFIG.catcher_tg_api_hash
+            StringSession(CONFIG.catcher_tg_string_session), CONFIG.catcher_tg_api_id, CONFIG.catcher_tg_api_hash,
+            **client_options(catcher=True)
         )
-    return TelegramClient("catcher_tg", CONFIG.catcher_tg_api_id, CONFIG.catcher_tg_api_hash)
+    return TelegramClient("catcher_tg", CONFIG.catcher_tg_api_id, CONFIG.catcher_tg_api_hash,
+                          **client_options(catcher=True))
 
 
 def message_link(entity, message_id: int, fallback_url: str) -> str:
@@ -127,11 +140,23 @@ async def open_client():
     if not CONFIG.catcher_tg_api_id or not CONFIG.catcher_tg_api_hash:
         raise RuntimeError("CATCHER_TG_API_ID/CATCHER_TG_API_HASH не заданы в .env")
     client = _build_client()
-    await client.connect()
     try:
+        for attempt in range(1, CONNECT_ATTEMPTS + 1):
+            try:
+                await asyncio.wait_for(client.connect(), CONNECT_TIMEOUT)
+                break
+            except (ConnectionError, OSError, asyncio.TimeoutError):
+                if attempt == CONNECT_ATTEMPTS:
+                    raise
+                logger.warning("ловец: нет связи с Telegram, попытка %s/%s, жду %s с", attempt,
+                               CONNECT_ATTEMPTS, CONNECT_RETRY_PAUSE)
+                await asyncio.sleep(CONNECT_RETRY_PAUSE)
         yield client
     finally:
-        await client.disconnect()
+        try:
+            await asyncio.wait_for(client.disconnect(), CLEANUP_TIMEOUT)
+        except (ConnectionError, OSError, asyncio.TimeoutError):
+            logger.warning("ловец: соединение Telegram закрыто с сетевой ошибкой")
 
 
 async def fetch_new_messages(conn, source, client: TelegramClient | None = None) -> int:
@@ -143,6 +168,14 @@ async def fetch_new_messages(conn, source, client: TelegramClient | None = None)
         async with open_client() as own_client:
             return await fetch_new_messages(conn, source, own_client)
 
+    try:
+        async with asyncio.timeout(FETCH_TIMEOUT):
+            return await _fetch_messages(conn, source, client)
+    except asyncio.TimeoutError as exc:
+        raise SourceFetchTimeout("источник не ответил за отведённое время; повтор позже") from exc
+
+
+async def _fetch_messages(conn, source, client) -> int:
     entity = await _resolve_entity(client, conn, source)
     offset_id = int(source["last_message_id"]) if source["last_message_id"] else 0
     cutoff = datetime.now(timezone.utc) - timedelta(days=CONFIG.catcher_max_message_age_days)
@@ -176,7 +209,11 @@ async def fetch_new_messages(conn, source, client: TelegramClient | None = None)
             continue
 
     for message in messages:
-        sender = await message.get_sender()
+        sender = getattr(message, "sender", None)
+        if sender is None:
+            # Не держать write transaction во время сетевого RPC за автором.
+            conn.commit()
+            sender = await message.get_sender()
         username = getattr(sender, "username", None)
         author = username or getattr(sender, "first_name", None)
         row_id = catcher_db.insert_raw_message(

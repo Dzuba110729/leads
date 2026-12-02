@@ -7,6 +7,13 @@ import llm
 from prompts import GUARD_HIGH_CONFIDENCE_MARKERS, GUARD_SYSTEM_PROMPT
 
 
+GUARD_SCHEMA = {
+    "type": "object", "additionalProperties": False,
+    "properties": {"is_injection": {"type": "boolean"}, "reasoning": {"type": "string"}},
+    "required": ["is_injection", "reasoning"],
+}
+
+
 @dataclass
 class GuardResult:
     is_injection: bool
@@ -23,7 +30,11 @@ def check(text: str) -> GuardResult:
     if _heuristic_check(text):
         return GuardResult(True, "высокоточный маркер инъекции найден эвристикой", "heuristic")
 
-    result = llm.call_json(GUARD_SYSTEM_PROMPT, text)
+    result = llm.call_json(GUARD_SYSTEM_PROMPT, text, schema=GUARD_SCHEMA)
+    return _from_result(result)
+
+
+def _from_result(result):
     if result is not None:
         return GuardResult(
             is_injection=bool(result.get("is_injection", False)),
@@ -33,3 +44,9 @@ def check(text: str) -> GuardResult:
 
     # Деградированный режим без LLM (раздел 10 ТЗ): без явного маркера — пропускаем.
     return GuardResult(False, "LLM недоступен, эвристика маркеров не сработала", "fallback_pass")
+
+
+async def acheck(text: str) -> GuardResult:
+    if _heuristic_check(text):
+        return GuardResult(True, "высокоточный маркер инъекции найден эвристикой", "heuristic")
+    return _from_result(await llm.acall_json(GUARD_SYSTEM_PROMPT, text, schema=GUARD_SCHEMA))

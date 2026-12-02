@@ -1,0 +1,28 @@
+{
+  "version": "0.172.0",
+  "registry": "https://registry.npmjs.org",
+  "repository": "https://github.com/openai/codex",
+  "packages": {
+    "platform": {
+      "version": "0.172.0-darwin-arm64",
+      "tarball": "https://registry.npmjs.org/@openai/codex/-/codex-0.172.0-darwin-arm64.tgz",
+      "sha256": "49db4f169ecb69222b4bc20748e3b71eb8d8310dc497560b4ee3262cb076de51",
+      "integrity": "sha512-B239wE7pGeOmjylfqLymDIwuL4QgQR7pQZc5phHpZ3t8UVkno9AS3dNPEprm7AzZHw3kf2I6Uf+uOFfjGegELQ==",
+      "registry_signatures_verified": 2,
+      "registry_key": "SHA256:DhQ8wR5APBvFHLF/+Tc+AYvPOdTpcIDqOhxsBHRwC7U"
+    },
+    "wrapper": {
+      "version": "0.172.0",
+      "tarball": "https://registry.npmjs.org/@openai/codex/-/codex-0.172.0.tgz",
+      "sha256": "40777b4155e19f2625bc39a74a94d7d24f84efe006dbdcc4a83fab25de8d7e79",
+      "integrity": "sha512-yHf/6wbw4Zvha2M2ylDhDrU9FgfKLYgV6xSzSjlz3gxQNsiVLkXo+fPGwBqvP0A5geLtZs9wAbq+1v7+ZVWJ0g==",
+      "registry_signatures_verified": 2,
+      "registry_key": "SHA256:DhQ8wR5APBvFHLF/+Tc+AYvPOdTpcIDqOhxsBHRwC7U"
+    }
+  },
+  "binary_sha256": "f30a99714dc984876864239ef60563949b1e21421a7c9180422f51fd39186bc6",
+  "binary_relative_path": "secrets/codex-runtime/0.172.0/platform/package/vendor/aarch64-apple-darwin/bin/codex",
+  "trust": "HTTPS official npm namespace + npm ECDSA registry signatures + SHA-512 archives + exact binary SHA-256",
+  "apple_strict_signature": "invalid even in exact official npm payload; not used as integrity proof",
+  "sigstore_attestation": "retained for audit; not independently cryptographically verified"
+}

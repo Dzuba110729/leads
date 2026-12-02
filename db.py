@@ -115,6 +115,23 @@ SCHEMA: dict[str, str] = {
             error TEXT
         )
     """,
+    # Первое сообщение кандидату ловца из VK (кнопка «🤖 Написать в ВК»): уходит браузером на
+    # ближайшем тике поллера; peer_id/lead_id заполняются после отправки.
+    "vk_first_outbox": """
+        CREATE TABLE IF NOT EXISTS vk_first_outbox (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            candidate_id INTEGER NOT NULL UNIQUE,
+            path TEXT NOT NULL,
+            name TEXT,
+            quote TEXT,
+            text TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            sent_at TEXT,
+            error TEXT,
+            peer_id INTEGER,
+            lead_id INTEGER
+        )
+    """,
     "users": """
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -159,7 +176,7 @@ ADDITIVE_COLUMNS: dict[str, dict[str, str]] = {
     "handoff": {},
     "meta": {},
     "agent_history": {},
-    "vk_peers": {}, "vk_dialogs": {}, "vk_sent": {}, "vk_outbox": {},
+    "vk_peers": {}, "vk_dialogs": {}, "vk_sent": {}, "vk_outbox": {}, "vk_first_outbox": {},
     "users": {},
 }
 

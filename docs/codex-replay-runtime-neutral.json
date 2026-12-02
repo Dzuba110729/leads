@@ -1,0 +1,76 @@
+{
+  "fixture_version": 1,
+  "model_requested": "gpt-6.2-sol",
+  "auth": "chatgpt",
+  "real_model_calls": [
+    {
+      "n": 1,
+      "type": "prefilter",
+      "priority": "live",
+      "standing_sha256": "3a1175403a522d07232eacec752b40ced2d864fe3b16fcda12343355eec3811e",
+      "boundary_sha256": "c6202d372caf9fd7f5fcd7c7580f61be303a3b53b11262ca71846776c53f0a52",
+      "schema_sha256": "ed82fd0455c93c75f36c92ef2e587b9dd83a127210838bb18eb24d8d03998ba3",
+      "model_requested": "gpt-6.2-sol",
+      "reasoning_effort": "low",
+      "cli_version": "0.172.0",
+      "started_monotonic": 5176871.634,
+      "answer": {
+        "items": [
+          42
+        ]
+      },
+      "seconds": 5.676,
+      "input": "42"
+    }
+  ],
+  "scenarios": {
+    "neutral_smoke": {
+      "answer": {
+        "items": [
+          42
+        ]
+      }
+    }
+  },
+  "checks": {
+    "neutral_subscription_json": true
+  },
+  "isolation": "temporary HOME/DB; application sockets/subprocesses/external effects blocked; CLI subscription auth only",
+  "not_verified": [
+    "24/7 availability",
+    "actual subscription exhaustion",
+    "TG/VK/Google/Megabitra",
+    "launchd environment",
+    "general population recall"
+  ],
+  "cli_sha256": "f30a99714dc984876864239ef60563949b1e21421a7c9180422f51fd39186bc6",
+  "cli_version": "0.172.0",
+  "source_sha256": {
+    "codex_cli.py": "6421f6f41904bd57ed15364d1b8ac5fbc2f93d8ec81700f9866c75e320d92f70",
+    "codex_models.json": "697833b0b6d62243f5693aa6778904977f01a40996c1d5545ea85ad70db02b4e",
+    "scripts/codex_replay.py": "4730fc5e273006550dfd58fdcfb1c28e37dc71bf323f20ad8edda23cfba1b2fc",
+    "agent_bot.py": "fb98f9bc21786f0b8d6d55b765be3c70a7f5967777cdb7ebfe1de6495a794dde",
+    "catcher_pipeline.py": "34a9628afb4235cb21584a2baf0ec804151e668e5491ae69c022b03b1888aeba"
+  },
+  "cli_copied_pin": false,
+  "cli_copied_app_pin": false,
+  "parts": [
+    "neutral_smoke"
+  ],
+  "completed_parts": [
+    "neutral_smoke"
+  ],
+  "fixture_sha256": {
+    "codex_replay.json": "a28e18244b78be2904696b860e20e97065ebabbf578e8e720b2a9c48fcee09c1",
+    "codex_replay_prices.json": "9315de419035f814272eec7025aa9e41b488c4c1add842a2eb9f33590cd33a43"
+  },
+  "latency_by_type": {
+    "prefilter": {
+      "count": 1,
+      "min": 5.676,
+      "max": 5.676,
+      "mean": 5.676
+    }
+  },
+  "automated_checks_passed": true
+}

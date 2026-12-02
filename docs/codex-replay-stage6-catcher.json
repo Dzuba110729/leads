@@ -1,0 +1,31 @@
+{
+  "fixture_version": 1,
+  "model_requested": "gpt-6.2-sol",
+  "auth": "unconfirmed",
+  "real_model_calls": [],
+  "scenarios": {},
+  "checks": {},
+  "isolation": "temporary HOME/DB; application sockets/subprocesses/external effects blocked; CLI subscription auth only",
+  "not_verified": [
+    "24/7 availability",
+    "actual subscription exhaustion",
+    "TG/VK/Google/Megabitra",
+    "launchd environment",
+    "general population recall"
+  ],
+  "cli_sha256": "3b6d00deea5fabc50ad34be1872b8e4ead1638d23c68fabb7837edc07f0cf1e0",
+  "cli_copied_pin": true,
+  "parts": [
+    "catcher"
+  ],
+  "fixture_sha256": {
+    "codex_replay.json": "a28e18244b78be2904696b860e20e97065ebabbf578e8e720b2a9c48fcee09c1",
+    "codex_replay_prices.json": "9315de419035f814272eec7025aa9e41b488c4c1add842a2eb9f33590cd33a43"
+  },
+  "auth_diagnostic": {
+    "rc": -9,
+    "error_class": "cli",
+    "sandbox_denied": false,
+    "not_logged_in": false
+  }
+}

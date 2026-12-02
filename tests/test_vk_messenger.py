@@ -128,6 +128,49 @@ def test_rate_limits():
     assert "в одном диалоге" in vk_messenger.rate_allows(recent, recent + recent[:1], now, 20, 6)
 
 
+def test_goto_timeout_on_challenge_halts_sales():
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+    class Page:
+        url = "https://vk.ru/challenge.html?tid=x&hash429=y"
+
+        def goto(self, target, **kw):
+            raise PlaywrightTimeoutError("Page.goto: Timeout 30000ms exceeded.")
+
+    session = vk_messenger.BrowserSession()
+    session.page = Page()
+    with pytest.raises(vk_messenger.VkBlocked):
+        session._goto(vk_messenger.IM_URL)
+
+
+def test_check_pauses_vk_and_resumes_itself(tmp_path, monkeypatch):
+    """Проверка VK → пауза на VK_CHECK_PAUSE_HOURS с алертом; выход из аккаунта — остановка до человека."""
+    monkeypatch.setattr(CONFIG, "db_path", str(tmp_path / "t.db"))
+    sent = []
+
+    async def _notify(text, *a, **kw):
+        sent.append(text)
+
+    import alerts
+    monkeypatch.setattr(alerts, "notify_operators", _notify)
+    monkeypatch.setattr(vk_messenger, "STATUS", vk_messenger.Status())
+
+    asyncio.run(vk_messenger._halt("VK открыл служебную страницу (https://vk.ru/challenge.html?hash429=x)"))
+    assert vk_messenger.STATUS.auto_resume and "пауза до" in vk_messenger.STATUS.halted
+    assert len(sent) == 1 and "попробует сам" in sent[0]
+    with db.session() as conn:
+        assert vk_browser.pause_until(conn) is not None
+
+    vk_messenger.resume()  # «Возобновить VK» — оператор прошёл проверку
+    with db.session() as conn:
+        assert vk_browser.pause_until(conn) is None
+
+    asyncio.run(vk_messenger._halt("VK: аккаунт не залогинен в браузере"))
+    assert not vk_messenger.STATUS.auto_resume
+    with db.session() as conn:
+        assert vk_browser.pause_until(conn) is None
+
+
 def test_detect_block():
     assert vk_messenger.detect_block("https://vk.ru/im", "Сообщения", SELF) is None
     assert vk_messenger.detect_block("https://vk.ru/im", "", None)  # разлогинен
@@ -164,6 +207,19 @@ def test_profile_lock_gives_priority_to_dialogs():
     assert lock.acquire("x", timeout=0.01) and not lock.acquire("y", timeout=0.01)
 
 
+@pytest.fixture(autouse=True)
+def async_business_fakes(monkeypatch):
+    import main
+    def bridge(module, name):
+        async def invoke(*args, **kwargs):
+            return getattr(module, name)(*args, **kwargs)
+        return invoke
+    for module, names in ((main.guard, ("check",)),
+                          (main.pipeline, ("score_message", "generate_touch", "extract_order"))):
+        for name in names:
+            monkeypatch.setattr(module, "a" + name, bridge(module, name))
+
+
 # --- ядро продавца через фейковый браузер -------------------------------------------------------
 
 class _FakeSession:
@@ -180,7 +236,7 @@ class _FakeSession:
 
     def send(self, peer_id, text):
         self.sent.append((peer_id, text))
-        key = max(int(it["key"]) for it in self.items) + 1
+        key = max((int(it["key"]) for it in self.items), default=0) + 1
         self.items.append(_out(key, text))
         return key
 
@@ -337,3 +393,69 @@ def test_vk_crawl_not_more_often_than_min_hours(monkeypatch):
     assert wait == timedelta(hours=18)
     monkeypatch.setattr(CONFIG, "vk_crawl_min_hours", 0)
     assert catcher_service.vk_crawl_wait((now - timedelta(hours=2)).isoformat(), now) is None
+
+
+# --- первое сообщение по кнопке «🤖 Написать в ВК» -------------------------------------------------
+
+def _vk_candidate(db_path, author="id13750322", opener="Добрый день! Видел Ваш вопрос про СО"):
+    with db.session(db_path) as conn:
+        catcher_db.migrate(conn)
+        src = catcher_db.add_source(conn, "vk", "https://vk.com/club1")
+        mid = catcher_db.insert_raw_message(conn, src["id"], "1", "Елена", "ищу школу", None, None,
+                                            author_username=author)
+        return catcher_db.add_candidate(conn, mid, "ищу школу на СО", "ищет", None, opener)
+
+
+def test_first_message_queued_sent_and_reply_goes_to_seller(tmp_path, monkeypatch):
+    db_path, notes = _setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(CONFIG, "vk_sales_enabled", True)
+    cid = _vk_candidate(db_path)
+    assert vk_messenger.queue_first_message(cid) == "Елена"
+    with pytest.raises(RuntimeError):
+        vk_messenger.queue_first_message(cid)  # второй раз — нет
+    with db.session(db_path) as conn:
+        assert conn.execute("SELECT status FROM catch_candidates WHERE id = ?", (cid,)).fetchone()[0] == "contacted"
+
+    session = _FakeSession([])
+    assert asyncio.run(vk_messenger._send_first(session)) == [PEER]
+    assert session.sent == [(PEER, "Добрый день! Видел Ваш вопрос про СО")]
+    assert notes and "Написал в VK" in notes[-1]
+    with db.session(db_path) as conn:
+        assert vk_messenger.pending_first(conn) == []
+        lead = conn.execute("SELECT * FROM leads WHERE vk_id = ?", (PEER,)).fetchone()
+        assert lead["dialog_context"].split("\n") == [
+            "лид: [комментарий в группе VK] ищу школу на СО", "менеджер: Добрый день! Видел Ваш вопрос про СО"]
+        assert vk_messenger.get_dialog(conn, PEER)["last_cmid"] == 1
+
+    # лид ответил — дальше обычное ядро продавца, своё первое сообщение ручным не считается
+    session.items.append(_in(2, "Здравствуйте, а сколько стоит?"))
+    assert _run(session) is True
+    assert session.sent[-1] == (PEER, "Понял Вас. В каком классе ребёнок?")
+
+
+def test_first_message_closed_dialog_reports_error(tmp_path, monkeypatch):
+    db_path, notes = _setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(CONFIG, "vk_sales_enabled", True)
+    cid = _vk_candidate(db_path)
+    vk_messenger.queue_first_message(cid)
+    session = _FakeSession([])
+
+    def closed(peer_id, text):
+        raise vk_messenger.ClosedDialog("VK: поля ввода нет — человек закрыл личные сообщения")
+
+    session.send = closed
+    assert asyncio.run(vk_messenger._send_first(session)) == []
+    assert "Не получилось написать" in notes[-1] and "закрыл" in notes[-1]
+    with db.session(db_path) as conn:
+        assert vk_messenger.pending_first(conn) == []
+
+
+def test_first_message_only_for_vk_profiles(tmp_path, monkeypatch):
+    db_path, _ = _setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(CONFIG, "vk_sales_enabled", True)
+    assert vk_messenger.first_target("club123") is None and vk_messenger.first_target("/elenell/") == "elenell"
+    with pytest.raises(RuntimeError):
+        vk_messenger.queue_first_message(_vk_candidate(db_path, author="club5"))
+    monkeypatch.setattr(CONFIG, "vk_sales_enabled", False)
+    with pytest.raises(RuntimeError):
+        vk_messenger.queue_first_message(_vk_candidate(db_path, author="id5"))

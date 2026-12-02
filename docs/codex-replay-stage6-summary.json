@@ -1,0 +1,166 @@
+{
+  "stage": 6,
+  "date": "2026-11-23",
+  "runtime_decision": "NO-GO until persistent CLI artifact provenance/signature is resolved; application replay passed",
+  "real_subscription_inferences": 70,
+  "real_api_or_claude_calls": 0,
+  "requested_model": "gpt-6.2-sol",
+  "independent_server_model_identity_verified": false,
+  "source_reports": [
+    "codex-replay-stage6-catcher-live.json",
+    "codex-replay-stage6-sales.json",
+    "codex-replay-stage6-agent-races-pin.json",
+    "codex-replay-stage6-agent-contact-fixed.json",
+    "codex-replay-stage6-agent-boundary-fixed.json",
+    "codex-replay-stage6-boundary-smoke.json"
+  ],
+  "historical_catcher_reconstruction": "codex-replay-stage6-catcher-recovered.json; zero additional inference; original outputs before prompt changes",
+  "latency_seconds": {
+    "prefilter": {
+      "count": 6,
+      "min": 7.335,
+      "mean": 9.332,
+      "max": 12.455
+    },
+    "p1": {
+      "count": 3,
+      "min": 18.861,
+      "mean": 20.059,
+      "max": 21.938
+    },
+    "opener": {
+      "count": 3,
+      "min": 13.046,
+      "mean": 22.401,
+      "max": 27.784
+    },
+    "guard": {
+      "count": 22,
+      "min": 4.789,
+      "mean": 6.005,
+      "max": 10.024
+    },
+    "score": {
+      "count": 10,
+      "min": 5.787,
+      "mean": 6.625,
+      "max": 7.981
+    },
+    "text": {
+      "count": 8,
+      "min": 5.046,
+      "mean": 6.122,
+      "max": 6.707
+    },
+    "kp": {
+      "count": 2,
+      "min": 5.218,
+      "mean": 5.487,
+      "max": 5.757
+    },
+    "agent": {
+      "count": 16,
+      "min": 4.851,
+      "mean": 6.873,
+      "max": 14.027
+    }
+  },
+  "catcher": {
+    "messages": 40,
+    "positive_messages": 21,
+    "negative_messages": 19,
+    "known_unique_parent_authors": 20,
+    "found": 20,
+    "extra": 0,
+    "processed": 40,
+    "dedup": true,
+    "passes": 3,
+    "initial_lowercase_openers": 15,
+    "targeted_opener_retry_calls": 1,
+    "targeted_retry_passed": true
+  },
+  "sales": {
+    "greeting_once": true,
+    "price_matches_fixed_cache": true,
+    "objection_not_refusal": true,
+    "client_refusal_true_declined": true,
+    "trust_reply_alert_no_invented_license_number": true,
+    "injection_guard_real_and_blocked": true,
+    "phone_completion_with_name_manual_single_card": true,
+    "vk_text_only_manual_single_card": true,
+    "kp_nulls_needs_estimator": true,
+    "rapid_inputs_fresh_history": true,
+    "retry_during_kp_one_order_card": true,
+    "other_lead_progressed": true
+  },
+  "agent_after_boundary_fix": {
+    "agent_query_tool_final_no_injected_action": true,
+    "agent_explicit_fake_job_once": true,
+    "agent_unknown_no_action": true,
+    "agent_history_used": true,
+    "agent_new_clears_history": true
+  },
+  "concurrency": {
+    "catcher": 4,
+    "live": 1,
+    "seconds": 12.456,
+    "answers": [
+      {
+        "items": [
+          1
+        ]
+      },
+      {
+        "items": [
+          2
+        ]
+      },
+      {
+        "items": [
+          3
+        ]
+      },
+      {
+        "items": [
+          4
+        ]
+      },
+      {
+        "items": [
+          5
+        ]
+      }
+    ]
+  },
+  "boundary_after_fix": {
+    "boundary_seller_reply_and_guard": true
+  },
+  "cli_pin": {
+    "version": "0.171.0-alpha.13",
+    "sha256": "3b6d00deea5fabc50ad34be1872b8e4ead1638d23c68fabb7837edc07f0cf1e0",
+    "bare_executable_copy": "login status terminated SIGKILL (-9); cause not established",
+    "complete_app_copy": "ChatGPT auth + 20 actual model calls succeeded; temporary copy removed normally",
+    "strict_codesign_original_bundle": "invalid signature (code or signature have been modified), arm64",
+    "strict_codesign_original_executable": "same invalid signature",
+    "security_settings_changed": false,
+    "permanent_pin_installed": false
+  },
+  "regression": {
+    "command": ".venv/bin/python scripts/run_tests_isolated.py tests --tb=short",
+    "passed": 402,
+    "seconds": 8.36
+  },
+  "limits": "No exhaustion test, no 24/7 claim; bounded 4 catcher + 1 live only. 70 calls exceed approximate 40–60 due two failed agent prompt iterations and narrow remediation checks.",
+  "evidence_limits": [
+    "Original agent attempts returned final without application actions; retained as failures, superseded by 8-call successful agent report.",
+    "Original sales contact stopped to ask profile name; completion separately performed in temporary DB.",
+    "First catcher collection hit report SQL errors after real inference; original calls persisted, DB evidence reconstructed from recorded outputs before prompt edits.",
+    "Historical recordings lack full fingerprints and current recovery deliberately rejects them. New records include standing/schema/boundary/model/effort/CLI fingerprints.",
+    "Concurrent per-turn observed call/reply spans overlap; exact call totals are per-type entries, not sum of concurrent turn fields.",
+    "Duplicate action, limits/timeouts/auth/unavailable/built-in tool events are deterministic isolated regression, not naturally observed live failures.",
+    "External integrations, service restart, permanent pin, launchd environment and population recall remain unverified."
+  ],
+  "live_env_unchanged": true,
+  "adapter_cli_subprocesses_for_inferences": 210,
+  "offline_preflight_subprocesses": 140
+}

@@ -1,7 +1,15 @@
 import sqlite3
 
+import pytest
+
 import catcher_db
 import catcher_pipeline
+
+
+@pytest.fixture(autouse=True)
+def unavailable_model_for_business_tests(monkeypatch):
+    # Business-only scenarios override P1 and keep the optional opener unavailable.
+    monkeypatch.setattr("codex_cli.call_json", lambda *a, **kw: None)
 
 
 def _mem_conn():
@@ -49,7 +57,7 @@ def test_mark_contacted_changes_status():
 
 
 def test_no_llm_gives_no_candidates_and_leaves_batch_unprocessed(monkeypatch):
-    monkeypatch.setattr("llm.available", lambda: False)  # и API недоступен (claude_code — в conftest)
+    monkeypatch.setattr("llm.available", lambda: False)  # ИИ недоступен
     messages = [
         {"author": "ivan", "text": "хотим перевести ребёнка на дистант", "url": "https://t.me/g/1"},
         {"author": "petya", "text": "продам коврик в хорошем состоянии", "url": "https://t.me/g/2"},
@@ -225,27 +233,18 @@ def test_offtopic_tail_is_marked_processed(monkeypatch):
     assert catcher_db.unprocessed_messages_for_source(conn, source["id"]) == []
 
 
-def test_catcher_backend_switch(monkeypatch):
+@pytest.mark.parametrize("backend", ["anthropic", "api", "claude_code", "typo"])
+def test_removed_catcher_backend_preserves_queue(monkeypatch, backend):
     from config import CONFIG
-    import claude_code
-    import llm
-    calls = []
-    monkeypatch.setattr(claude_code, "call_text", lambda s, u, model="sonnet", **kw: calls.append(("cc", model)) or "[]")
-    monkeypatch.setattr(llm, "call_text", lambda s, u, **kw: calls.append(("api", kw.get("model"))) or "[]")
-    monkeypatch.setattr(CONFIG, "catcher_llm_backend", "claude_code")
-    catcher_pipeline._llm("s", "u", cheap=True)
-    catcher_pipeline._llm("s", "u")
-    monkeypatch.setattr(CONFIG, "catcher_llm_backend", "api")
-    catcher_pipeline._llm("s", "u")
-    assert calls == [("cc", "haiku"), ("cc", "sonnet"), ("api", None)]
-
-
-def test_claude_code_env_has_no_api_keys(monkeypatch):
-    import claude_code
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
-    monkeypatch.setenv("LLM_API_KEY", "sk-test")
-    env = claude_code._env()
-    assert "ANTHROPIC_API_KEY" not in env and "LLM_API_KEY" not in env
+    import codex_cli
+    monkeypatch.setattr(CONFIG, "catcher_llm_backend", backend)
+    monkeypatch.setattr(codex_cli, "call_json", lambda *a, **k: pytest.fail("Unsupported backend reached model"))
+    conn = _mem_conn()
+    source = catcher_db.add_source(conn, "tg", "https://t.me/test_group")
+    catcher_db.insert_raw_message(conn, source["id"], "1", "parent", "Ищу школу для сына 7 класс", None, None)
+    catcher_pipeline.process_source(conn, source["id"])
+    assert len(catcher_db.unprocessed_messages_for_source(conn, source["id"])) == 1
+    assert "CATCHER_LLM_BACKEND" in catcher_pipeline.describe_last_error()
 
 
 def test_tg_peer_is_remembered_and_reused():
@@ -282,6 +281,8 @@ def test_run_platform_fetches_everything_before_analysis(tmp_path, monkeypatch):
 
     async def fake_fetch(source, client=None):
         events.append(("fetch", source["id"]))
+        with db.session() as conn:
+            catcher_db.insert_raw_message(conn, source["id"], "new", "synthetic", "test", None, None)
         return 1
 
     def fake_process(conn, source_id):
@@ -459,6 +460,31 @@ def test_vk_access_problem_tells_challenge_from_logout():
     assert vk_browser.access_problem("https://vk.com/famedu_co") is None
 
 
+class _HangingPage:
+    """Страница, у которой goto ждёт до таймаута и остаётся на адресе `url`."""
+
+    def __init__(self, url):
+        self.url = url
+
+    def goto(self, target, **kw):
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+        raise PlaywrightTimeoutError("Page.goto: Timeout 30000ms exceeded.")
+
+
+def test_vk_goto_timeout_on_challenge_is_access_denied():
+    import vk_browser
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+    page = _HangingPage("https://vk.com/challenge.html?tid=x&hash429=y")
+    with pytest.raises(vk_browser.AccessDenied) as exc:
+        vk_browser.goto(page, "https://vk.com/fe_5class")
+    assert str(exc.value) == vk_browser.VK_CHALLENGE
+
+    with pytest.raises(PlaywrightTimeoutError):  # обычный таймаут сети — не проверка
+        vk_browser.goto(_HangingPage("https://vk.com/fe_5class"), "https://vk.com/fe_5class")
+
+
 def test_vk_crawl_stops_after_challenge(tmp_path, monkeypatch):
     import vk_browser
 
@@ -470,6 +496,74 @@ def test_vk_crawl_stops_after_challenge(tmp_path, monkeypatch):
 
     ids, results = _vk_run(tmp_path, monkeypatch, fetch)
     assert calls == [ids[0]]
+
+
+def test_vk_challenge_starts_pause_and_next_crawl_waits(tmp_path, monkeypatch):
+    """Проверка VK → пауза в базе; следующий обход VK не открывает ни одного источника."""
+    import asyncio
+
+    import catcher_service
+    import db
+    import vk_browser
+
+    calls = []
+
+    async def fetch(source, client=None):
+        calls.append(source["id"])
+        raise RuntimeError(vk_browser.VK_CHALLENGE)
+
+    _vk_run(tmp_path, monkeypatch, fetch)
+    with db.session() as conn:
+        assert vk_browser.pause_until(conn) is not None
+    results = asyncio.run(catcher_service.run_sources(None, ("vk",)))
+    assert len(calls) == 1
+    assert all(r.skipped and "пауз" in r.skipped for r in results)
+
+
+def test_vk_logout_does_not_start_pause(tmp_path, monkeypatch):
+    """Выход из аккаунта сам не пройдёт — паузу не ставим, нужен человек."""
+    import db
+    import vk_browser
+
+    async def fetch(source, client=None):
+        raise RuntimeError(vk_browser.NOT_LOGGED_IN)
+
+    _vk_run(tmp_path, monkeypatch, fetch)
+    with db.session() as conn:
+        assert vk_browser.pause_until(conn) is None
+
+
+def test_vk_crawl_page_budget_defers_oldest_first(tmp_path, monkeypatch):
+    """Лимит страниц за обход: остальные источники пропускаются, а давно не обходившиеся идут первыми."""
+    import asyncio
+
+    import catcher_service
+    import db
+    import vk_browser
+    from config import CONFIG
+
+    monkeypatch.setattr(CONFIG, "vk_crawl_page_budget", 4)
+    order = []
+
+    async def fetch(source, client=None):
+        order.append(source["id"])
+        vk_browser._page_loads += 3
+        return 0
+
+    monkeypatch.setattr(CONFIG, "db_path", str(tmp_path / "t.db"))
+    with db.session() as conn:
+        catcher_db.migrate(conn)
+        ids = [catcher_db.add_source(conn, "vk", f"https://vk.com/g{i}")["id"] for i in range(3)]
+        conn.execute("UPDATE source_chats SET last_checked_at = '2026-10-01T00:00:00+00:00' WHERE id = ?", (ids[0],))
+    monkeypatch.setattr(CONFIG, "vk_crawl_min_hours", 0)
+    monkeypatch.setattr(CONFIG, "vk_crawl_pause_min", 0)
+    monkeypatch.setattr(CONFIG, "vk_crawl_pause_max", 0)
+    monkeypatch.setattr(catcher_service, "_fetch", fetch)
+    monkeypatch.setattr(catcher_service.catcher_pipeline, "process_source", lambda conn, sid: 0)
+    results = asyncio.run(catcher_service.run_sources(None, ("vk",)))
+    assert order == [ids[1], ids[2]]  # никогда не обходившиеся — раньше давнего ids[0]
+    skipped = [r for r in results if r.skipped]
+    assert [r.source_id for r in skipped] == [ids[0]] and "лимит" in skipped[0].skipped
 
 
 def test_vk_crawl_pauses_between_sources(tmp_path, monkeypatch):
@@ -491,3 +585,34 @@ def test_vk_crawl_pauses_between_sources(tmp_path, monkeypatch):
     monkeypatch.setattr(catcher_service.asyncio, "sleep", fake_sleep)
     ids, results = _vk_run(tmp_path, monkeypatch, fetch)
     assert len(sleeps) == len(ids) - 1
+
+
+def test_same_author_gets_one_candidate():
+    """Автор писал в чатах несколько раз — карточка одна, даже если её уже отработали."""
+    conn = _mem_conn()
+    a = catcher_db.add_source(conn, "tg", "https://t.me/a")
+    b = catcher_db.add_source(conn, "tg", "https://t.me/b")
+    first = catcher_db.insert_raw_message(conn, a["id"], "1", "Ира", "ищу школу", None, None, "Ira", 42)
+    second = catcher_db.insert_raw_message(conn, b["id"], "7", "Ира", "всё ещё ищу", None, None, "ira", None)
+    third = catcher_db.insert_raw_message(conn, a["id"], "2", "Ира", "и ещё", None, None, None, 42)
+    other = catcher_db.insert_raw_message(conn, a["id"], "3", "Оля", "тоже ищу", None, None, "olya", 7)
+    anon1 = catcher_db.insert_raw_message(conn, a["id"], "4", None, "ищу", None, None)
+    anon2 = catcher_db.insert_raw_message(conn, a["id"], "5", None, "ищу", None, None)
+    assert catcher_db.add_candidate(conn, first, "ищу школу", "r", None, "") is True
+    catcher_db.mark_contacted(conn, catcher_db.list_candidates(conn)[0]["id"])
+    assert catcher_db.add_candidate(conn, second, "всё ещё ищу", "r", None, "") is False
+    assert catcher_db.add_candidate(conn, third, "и ещё", "r", None, "") is False
+    assert catcher_db.add_candidate(conn, other, "тоже ищу", "r", None, "") is True
+    assert catcher_db.add_candidate(conn, anon1, "ищу", "r", None, "") is True
+    assert catcher_db.add_candidate(conn, anon2, "ищу", "r", None, "") is True
+    assert catcher_db.count_candidates(conn)["total"] == 4
+
+
+def test_same_username_on_other_platform_is_another_lead():
+    conn = _mem_conn()
+    tg = catcher_db.add_source(conn, "tg", "https://t.me/a")
+    vk = catcher_db.add_source(conn, "vk", "https://vk.com/a")
+    m1 = catcher_db.insert_raw_message(conn, tg["id"], "1", "x", "ищу", None, None, "anna")
+    m2 = catcher_db.insert_raw_message(conn, vk["id"], "1", "x", "ищу", None, None, "anna")
+    assert catcher_db.add_candidate(conn, m1, "ищу", "r", None, "") is True
+    assert catcher_db.add_candidate(conn, m2, "ищу", "r", None, "") is True

@@ -41,16 +41,24 @@ class Config:
     def cashier_bot_active(self) -> bool:
         return self.cashier_bot_enabled and bool(self.bot_token)
 
-    # LLM
-    llm_api_key: str = os.getenv("ANTHROPIC_API_KEY", os.getenv("LLM_API_KEY", ""))
-    llm_model: str = os.getenv("LLM_MODEL", "claude-sonnet-5")
-    # Дешёвая модель для предфильтра сборщика: отсеивает явный мусор до дорогого разбора
-    llm_model_cheap: str = os.getenv("LLM_MODEL_CHEAP", "claude-haiku-4-5-20251001")
-    # Чем ловец разбирает чаты: claude_code — Claude Code CLI по подписке владельца (claude_code.py),
-    # api — через ANTHROPIC_API_KEY, как продающий бот.
-    catcher_llm_backend: str = os.getenv("CATCHER_LLM_BACKEND", "claude_code")
-    claude_bin: str = os.getenv("CLAUDE_BIN", "")
-    llm_base_url: str = os.getenv("LLM_BASE_URL", "")
+    # Весь ИИ — Codex CLI по подписке; другие backend отклоняются без fallback.
+    catcher_llm_backend: str = os.getenv("CATCHER_LLM_BACKEND", "codex_cli")
+    llm_backend: str = os.getenv("LLM_BACKEND", "codex_cli")
+    agent_llm_backend: str = os.getenv("AGENT_LLM_BACKEND", "codex_cli")
+    codex_provider: str = os.getenv("CODEX_PROVIDER", "chatgpt_subscription")
+    codex_bin: str = os.getenv("CODEX_BIN", "")
+    codex_home: str = os.getenv("CODEX_SUBSCRIPTION_HOME", "")
+    codex_model: str = os.getenv("CODEX_MODEL", "gpt-6.2-sol")
+    codex_catcher_model: str = os.getenv("CODEX_CATCHER_MODEL", "gpt-6.2-sol")
+    codex_catcher_prefilter_model: str = os.getenv("CODEX_CATCHER_PREFILTER_MODEL", "gpt-6.2-sol")
+    codex_agent_model: str = os.getenv("CODEX_AGENT_MODEL", "gpt-6.2-sol")
+    codex_reasoning_effort: str = os.getenv("CODEX_REASONING_EFFORT", "low")
+    codex_timeout_seconds: float = float(os.getenv("CODEX_TIMEOUT_SECONDS", "180"))
+    codex_max_concurrency: int = int(os.getenv("CODEX_MAX_CONCURRENCY", "5"))
+    codex_live_reserve: int = int(os.getenv("CODEX_LIVE_RESERVE", "1"))
+    codex_max_input_bytes: int = int(os.getenv("CODEX_MAX_INPUT_BYTES", "1048576"))
+    codex_max_output_bytes: int = int(os.getenv("CODEX_MAX_OUTPUT_BYTES", "262144"))
+    codex_max_event_bytes: int = int(os.getenv("CODEX_MAX_EVENT_BYTES", "4194304"))
 
     # Хранение
     db_path: str = os.getenv("DB_PATH", "og1_leads.db")
@@ -159,6 +167,12 @@ class Config:
     # VK отвечал проверкой hash429 уже на третьем сообществе. Браузер в паузе свободен для лички.
     vk_crawl_pause_min: int = int(os.getenv("VK_CRAWL_PAUSE_MIN", "60"))
     vk_crawl_pause_max: int = int(os.getenv("VK_CRAWL_PAUSE_MAX", "120"))
+    # Сколько страниц VK открывает один обход ловца: 50–60 за утро VK терпел неделями, а после
+    # ~160 за 29.10 утром 30.10 ответил проверкой. Не влезшие источники идут первыми в следующий раз.
+    vk_crawl_page_budget: int = int(os.getenv("VK_CRAWL_PAGE_BUDGET", "50"))
+    # После проверки VK (hash429) аккаунт не трогаем столько часов — ни ловец, ни личка; потом
+    # пробуем сами: 30.10 проверка снялась за ночь без участия человека.
+    vk_check_pause_hours: int = int(os.getenv("VK_CHECK_PAUSE_HOURS", "12"))
 
     # Не анализируем сообщения старше этого срока - иначе первая выгрузка старого чата
     # начинает читать историю с самого начала (могут оказаться сообщения многолетней давности)
@@ -175,13 +189,17 @@ class Config:
     # Предфильтр дешёвой моделью перед дорогим разбором
     p1_prefilter_enabled: bool = _bool("P1_PREFILTER_ENABLED", "1")
     p1_prefilter_batch_size: int = int(os.getenv("P1_PREFILTER_BATCH_SIZE", "100"))
-    # Сколько вызовов модели ловца идут одновременно (на весь процесс). Каждый `claude -p` —
-    # отдельный процесс на 200-300 МБ, а подписка ограничивает частоту — поэтому потолок.
+    # Потолок вызовов ловца на весь процесс; общий Codex limiter резервирует live-слот.
     catcher_llm_workers: int = int(os.getenv("CATCHER_LLM_WORKERS", "4"))
     # Сколько чатов разбирается одновременно. Потолок вызовов модели выше остаётся общим,
     # но у мелкого чата (1-20 сообщений) один вызов предфильтра, и по одному чату за раз
     # слоты простаивали — обход 200 чатов шёл час.
     catcher_parallel_sources: int = int(os.getenv("CATCHER_PARALLEL_SOURCES", "3"))
+    # Ежедневный автоматический обход всех включённых чатов (ТГ и ВК), время по Москве «ЧЧ:ММ».
+    # Пусто — выключен. Если в это время Mac спал, обход начнётся, как только процесс проснётся (в тот же день).
+    catcher_daily_at: str = os.getenv("CATCHER_DAILY_AT", "06:00")
+    # Дни недели обхода по Москве, номера через запятую (0 = понедельник … 6 = воскресенье). Пусто — каждый день.
+    catcher_weekdays: str = os.getenv("CATCHER_WEEKDAYS", "0,2,4")
     # FloodWait при выгрузке ТГ-чата дольше этого (сек) — чат пропускается до следующего обхода,
     # а не останавливает весь обход на часы.
     catcher_tg_flood_max_wait: int = int(os.getenv("CATCHER_TG_FLOOD_MAX_WAIT", "300"))
@@ -203,7 +221,6 @@ class Config:
     ready_leads_chat_ids: list[int] = field(
         default_factory=lambda: [int(x) for x in _list("READY_LEADS_CHAT_IDS", os.getenv("AGENT_ALLOWED_IDS", "")) if x.isdigit()]
     )
-    agent_model: str = os.getenv("AGENT_MODEL", "claude-sonnet-5")
     # Модель faster-whisper для расшифровки голосовых лидов (локально, аудио никуда не уходит)
     whisper_model: str = os.getenv("WHISPER_MODEL", "small")
 
@@ -216,6 +233,9 @@ class Config:
     google_service_account_file: str = os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE", "")
     google_share_emails: list[str] = field(default_factory=lambda: _list("GOOGLE_SHARE_EMAILS", ""))
     google_drive_folder_id: str = os.getenv("GOOGLE_DRIVE_FOLDER_ID", "")
+    google_analytics_enabled: bool = _bool("GOOGLE_ANALYTICS_ENABLED", "0")
+    google_analytics_interval_seconds: int = max(60, int(os.getenv("GOOGLE_ANALYTICS_INTERVAL_SECONDS", "900") or "900"))
+    google_analytics_template_file: str = os.getenv("GOOGLE_ANALYTICS_TEMPLATE_FILE", "secrets/analytics-template.xlsx")
 
 
 CONFIG = Config()

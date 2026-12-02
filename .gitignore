@@ -1,9 +1,17 @@
 .env
+.env.*
+!.env.example
 *.session
 *.session-journal
 *.db
 *.db-shm
 *.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
 __pycache__/
 *.pyc
 .pytest_cache/
@@ -19,6 +27,8 @@ venv/
 # Ключ сервисного аккаунта Google — секрет
 secrets/
 *service-account*.json
+client_secret*.json
+google-token*.json
 
 # логи и резервные копии базы: в них тексты сообщений людей из чатов
 *.log

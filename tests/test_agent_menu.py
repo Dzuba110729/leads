@@ -61,17 +61,12 @@ def test_history_starts_with_user_and_alternates(tmp_path, monkeypatch):
 def test_failed_answer_leaves_no_history(tmp_path, monkeypatch):
     _db(tmp_path, monkeypatch)
 
-    class Boom:
-        class messages:
-            @staticmethod
-            async def create(**kw):
-                raise RuntimeError("сеть")
-
-    monkeypatch.setattr(agent_bot, "_client", Boom())
-    try:
+    async def failed(*args, **kwargs):
+        raise agent_bot.AgentFailure("сеть")
+    monkeypatch.setattr(agent_bot.codex_cli, "acall_json", failed)
+    import pytest
+    with pytest.raises(agent_bot.AgentFailure):
         asyncio.run(agent_bot.answer(None, 5, "привет"))
-    except RuntimeError:
-        pass
     with db.session() as conn:
         assert db.load_agent_history(conn, 5, 10) == []
 
@@ -138,7 +133,7 @@ def test_candidate_paging(tmp_path, monkeypatch):
             mid = catcher_db.insert_raw_message(
                 conn, source_chat_id=src["id"], external_id=str(i), author="Оля", text="ищем школу",
                 url=f"https://t.me/parents/{i}", posted_at="2026-09-20T10:00:00+00:00",
-                author_username="olya", author_tg_id=7,
+                author_username=f"olya{i}", author_tg_id=7 + i,
             )
             catcher_db.add_candidate(conn, raw_message_id=mid, quote=f"ищем школу {i}", reason="ищет",
                                      contact_url=None, opener_text="Здравствуйте")
@@ -268,9 +263,9 @@ def test_maybe_candidates_are_hidden(tmp_path, monkeypatch):
 
 def test_llm_error_is_explained():
     import llm
-    llm.last_error = "Error code: 400 - Your credit balance is too low to access the Anthropic API."
-    assert "закончились деньги" in llm.describe_last_error()
-    llm.last_error = None
+    llm.restore_error(llm.StepError("subscription_limit", "Лимит подписки; повторите позже"))
+    assert "Лимит подписки" in llm.describe_last_error()
+    llm.reset_thread_state()
 
 
 def test_sources_list_is_paginated_for_many_chats(tmp_path, monkeypatch):
