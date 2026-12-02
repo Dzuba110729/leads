@@ -43,8 +43,14 @@ def _rub(value: str) -> int | None:
 
 def _tab_grades(page: str) -> dict[str, int]:
     """«#tab-9» → 3 по ссылкам-переключателям классов."""
-    return {m.group(1): int(m.group(2))
-            for m in re.finditer(r'href="#(tab-\d+)"[^>]*>\s*(\d{1,2})\s*класс', page)}
+    grades = {m.group(1): int(m.group(2))
+              for m in re.finditer(r'href="#(tab-\d+)"[^>]*>\s*(\d{1,2})\s*класс', page)}
+    for button in re.findall(r'<button\b[^>]*>', page, re.I):
+        tab = re.search(r'\bdata-tab=["\'](tab-\d+)["\']', button)
+        grade = re.search(r'\bdata-class=["\'](\d{1,2})["\']', button)
+        if tab and grade:
+            grades[tab.group(1)] = int(grade.group(1))
+    return grades
 
 
 def _tariff_section(page: str, heading: str) -> str:

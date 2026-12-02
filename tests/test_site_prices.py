@@ -73,6 +73,18 @@ def test_broken_page_is_rejected():
     assert "странная цена" in sp.validate(sp.parse_prices(weird))
 
 
+def test_current_button_grade_switcher_and_reordered_attributes():
+    page = PRICES_PAGE
+    for grade in range(3, 12):
+        page = page.replace(
+            f'<a href="#tab-{grade + 6}" class="tabs__link">{grade} класс</a>',
+            f'<button data-class="{grade}" aria-controls="tab-{grade + 6}"\n'
+            f' data-tab="tab-{grade + 6}" role="tab"><span>{grade} класс</span></button>')
+    prices = sp.parse_prices(page)
+    assert sp.validate(prices) is None
+    assert prices == sp.parse_prices(PRICES_PAGE)
+
+
 def _stored(prices, promos):
     prices["grades"] = {t: {str(g): p for g, p in grades.items()} for t, grades in prices["grades"].items()}
     return {**prices, "promos": promos, "fetched_at": "2026-10-16T08:00:00+00:00"}
