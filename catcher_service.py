@@ -518,6 +518,8 @@ async def run_platform(platform: str, source_ids: list[int] | None = None, *, an
                         from catcher_tg import SourceFetchTimeout
                         from telethon.errors import ChannelPrivateError, ChatAdminRequiredError
                         if platform == "tg" and isinstance(exc, (SourceFetchTimeout, ChannelPrivateError, ChatAdminRequiredError)):
+                            if isinstance(exc, SourceFetchTimeout):
+                                result.fetched = exc.fetched
                             seconds = 300 if isinstance(exc, SourceFetchTimeout) else 86400
                             result.error = ("источник не ответил вовремя" if isinstance(exc, SourceFetchTimeout)
                                             else "нет доступа к чату у аккаунта ловца")

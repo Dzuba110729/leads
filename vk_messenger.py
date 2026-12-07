@@ -40,6 +40,7 @@ import asyncio
 import logging
 import random
 import re
+import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -996,6 +997,35 @@ def _save_health(phase: str) -> None:
             "updated_at": db.now()}, ensure_ascii=False))
 
 
+async def _poll_tick(hooks: Hooks) -> None:
+    with db.session() as conn:
+        paused = vk_browser.pause_until(conn) is not None
+    if paused:
+        _save_health("paused")
+    if STATUS.halted and STATUS.auto_resume and not paused:
+        logger.info("VK: пауза после проверки кончилась — пробую снова")
+        STATUS.halted = None
+        STATUS.auto_resume = False
+    if not CONFIG.vk_sales_enabled or STATUS.halted or paused or not in_working_hours():
+        return
+    try:
+        await poll_once(hooks)
+    except Exception as exc:
+        if isinstance(exc, sqlite3.OperationalError) and db.is_lock_error(exc):
+            raise
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+        if isinstance(exc, (PlaywrightTimeoutError, MessengerNotReady)):
+            STATUS.last_error = ("VK: таймаут загрузки страницы" if isinstance(exc, PlaywrightTimeoutError)
+                                 else str(exc))
+            _save_health("timeout" if isinstance(exc, PlaywrightTimeoutError) else "not_ready")
+            logger.warning("%s; повтор на следующем тике", STATUS.last_error)
+        else:
+            STATUS.last_error = f"VK: ошибка опроса ({type(exc).__name__})"
+            _save_health("error")
+            logger.exception("VK: тик поллера упал")
+
+
 async def run_forever(hooks: Hooks) -> None:
     """Фоновая задача main.py. Флаг VK_SALES_ENABLED смотрится на каждом тике."""
     if not CONFIG.vk_sales_enabled:
@@ -1005,29 +1035,12 @@ async def run_forever(hooks: Hooks) -> None:
                     CONFIG.vk_sales_max_per_hour, CONFIG.vk_sales_hours)
     await asyncio.sleep(30)  # дать процессу подняться (userbot, боты) до первого открытия браузера
     while True:
-        with db.session() as conn:
-            paused = vk_browser.pause_until(conn) is not None
-        if paused:
-            _save_health("paused")
-        if STATUS.halted and STATUS.auto_resume and not paused:
-            logger.info("VK: пауза после проверки кончилась — пробую снова")
-            STATUS.halted = None
-            STATUS.auto_resume = False
-        if CONFIG.vk_sales_enabled and not STATUS.halted and not paused and in_working_hours():
-            try:
-                await poll_once(hooks)
-            except Exception as exc:
-                from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
-
-                if isinstance(exc, (PlaywrightTimeoutError, MessengerNotReady)):
-                    STATUS.last_error = ("VK: таймаут загрузки страницы" if isinstance(exc, PlaywrightTimeoutError)
-                                         else str(exc))
-                    _save_health("timeout" if isinstance(exc, PlaywrightTimeoutError) else "not_ready")
-                    logger.warning("%s; повтор на следующем тике", STATUS.last_error)
-                else:
-                    STATUS.last_error = f"VK: ошибка опроса ({type(exc).__name__})"
-                    _save_health("error")
-                    logger.exception("VK: тик поллера упал")
+        try:
+            await _poll_tick(hooks)
+        except sqlite3.OperationalError as exc:
+            if not db.is_lock_error(exc):
+                raise
+            logger.warning("VK: SQLite занята; повтор на следующем тике")
         event = _wake_event()
         try:
             await asyncio.wait_for(event.wait(), CONFIG.vk_sales_poll_seconds + random.uniform(0, 30))

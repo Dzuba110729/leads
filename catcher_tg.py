@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
@@ -27,10 +28,15 @@ CONNECT_RETRY_PAUSE = 15
 CONNECT_TIMEOUT = 35
 FETCH_TIMEOUT = 180
 CLEANUP_TIMEOUT = 10
+CHECKPOINT_EVERY = 100
 
 
 class SourceFetchTimeout(RuntimeError):
     """One slow source exhausted its budget; other sources can still be read."""
+
+    def __init__(self, message: str, *, fetched: int = 0):
+        super().__init__(message)
+        self.fetched = fetched
 
 
 def _build_client() -> TelegramClient:
@@ -168,14 +174,16 @@ async def fetch_new_messages(conn, source, client: TelegramClient | None = None)
         async with open_client() as own_client:
             return await fetch_new_messages(conn, source, own_client)
 
+    progress = {"fetched": 0}
     try:
         async with asyncio.timeout(FETCH_TIMEOUT):
-            return await _fetch_messages(conn, source, client)
+            return await _fetch_messages(conn, source, client, progress)
     except asyncio.TimeoutError as exc:
-        raise SourceFetchTimeout("источник не ответил за отведённое время; повтор позже") from exc
+        raise SourceFetchTimeout("источник не ответил за отведённое время; повтор позже",
+                                 fetched=progress["fetched"]) from exc
 
 
-async def _fetch_messages(conn, source, client) -> int:
+async def _fetch_messages(conn, source, client, progress=None) -> int:
     entity = await _resolve_entity(client, conn, source)
     offset_id = int(source["last_message_id"]) if source["last_message_id"] else 0
     cutoff = datetime.now(timezone.utc) - timedelta(days=CONFIG.catcher_max_message_age_days)
@@ -185,59 +193,67 @@ async def _fetch_messages(conn, source, client) -> int:
     offset_date = cutoff if offset_id == 0 else None
     fetched = 0
     max_seen_id = offset_id
-    messages = []
-    while True:
-        messages = []  # после FloodWait итерация начинается заново - без дублей
-        try:
-            async for message in client.iter_messages(
-                entity, offset_id=offset_id, offset_date=offset_date, reverse=True, limit=None
-            ):
-                if not message.text:
-                    continue
-                if message.date and message.date < cutoff:
-                    continue  # защитный фильтр на случай, если offset_date сработал не так
-                messages.append(message)
-                max_seen_id = max(max_seen_id, message.id)
-            break
-        except FloodWaitError as e:
-            if e.seconds > CONFIG.catcher_tg_flood_max_wait:
-                raise RuntimeError(
-                    f"Telegram просит подождать {e.seconds // 60 + 1} мин, чат пропущен до следующего обхода"
-                ) from e
-            logger.warning("FloodWaitError: жду %s сек и продолжаю", e.seconds)
-            await asyncio.sleep(e.seconds)
-            continue
+    saved_id = offset_id
+    batch = []
 
-    for message in messages:
-        sender = getattr(message, "sender", None)
-        if sender is None:
-            # Не держать write transaction во время сетевого RPC за автором.
-            conn.commit()
-            sender = await message.get_sender()
-        username = getattr(sender, "username", None)
-        author = username or getattr(sender, "first_name", None)
-        row_id = catcher_db.insert_raw_message(
-            conn,
-            source_chat_id=source["id"],
-            external_id=str(message.id),
-            author=author,
-            text=message.text,
-            url=message_link(entity, message.id, source["url"]),
-            posted_at=message.date.isoformat() if message.date else None,
-            author_username=username,
-            author_tg_id=getattr(sender, "id", None),
-            reply_to_external_id=str(message.reply_to_msg_id) if message.reply_to_msg_id else None,
-        )
-        if row_id is not None:
-            fetched += 1
-            # get_sender ходит в сеть: без промежуточных коммитов выгрузка большого чата
-            # держит базу минутами и мешает продающему боту.
-            if fetched % 100 == 0:
-                conn.commit()
+    def checkpoint():
+        nonlocal fetched, saved_id
+        if max_seen_id == saved_id:
+            return
+        # Держим транзакцию только на время записи пачки и её курсора.
+        with conn:
+            inserted = sum(catcher_db.insert_raw_message(conn, source["id"], *row) is not None
+                           for row in batch)
+            catcher_db.update_cursor(conn, source["id"], str(max_seen_id), checked=False)
+        batch.clear()
+        saved_id = max_seen_id
+        fetched += inserted
+        if progress is not None:
+            progress["fetched"] = fetched
 
-    if max_seen_id != offset_id:
-        catcher_db.update_cursor(conn, source["id"], str(max_seen_id))
-    else:
-        # Отметка обхода и без новых сообщений — иначе мёртвый чат не отличить от необойдённого.
+    seen = 0
+    try:
+        while True:
+            try:
+                async for message in client.iter_messages(
+                    entity, offset_id=max_seen_id, offset_date=offset_date, reverse=True, limit=None
+                ):
+                    if message.text and (not message.date or message.date >= cutoff):
+                        sender = getattr(message, "sender", None)
+                        if sender is None:
+                            checkpoint()
+                            sender = await message.get_sender()
+                        username = getattr(sender, "username", None)
+                        batch.append((
+                            str(message.id), username or getattr(sender, "first_name", None),
+                            message.text, message_link(entity, message.id, source["url"]),
+                            message.date.isoformat() if message.date else None, username,
+                            getattr(sender, "id", None),
+                            str(message.reply_to_msg_id) if message.reply_to_msg_id else None,
+                        ))
+                    # Курсор продвигается только после подготовки строки или намеренного пропуска.
+                    max_seen_id = max(max_seen_id, message.id)
+                    seen += 1
+                    if seen % CHECKPOINT_EVERY == 0:
+                        checkpoint()
+                break
+            except FloodWaitError as e:
+                checkpoint()
+                if e.seconds > CONFIG.catcher_tg_flood_max_wait:
+                    raise RuntimeError(
+                        f"Telegram просит подождать {e.seconds // 60 + 1} мин, чат пропущен до следующего обхода"
+                    ) from e
+                logger.warning("FloodWaitError: жду %s сек и продолжаю", e.seconds)
+                await asyncio.sleep(e.seconds)
+                # Продолжаем с последнего сохранённого ID, без прежнего offset_date.
+                if saved_id:
+                    offset_date = None
+    except sqlite3.Error:
+        raise  # пачка откатилась; следующий обход начнётся с сохранённого курсора
+    except (Exception, asyncio.CancelledError):
+        checkpoint()
+        raise
+    checkpoint()
+    with conn:
         catcher_db.mark_checked(conn, source["id"])
     return fetched

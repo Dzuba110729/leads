@@ -95,6 +95,7 @@ ADDITIVE_COLUMNS: dict[str, dict[str, str]] = {
         "added_at": "TEXT",
         "fetch_retry_at": "TEXT",
         "fetch_error": "TEXT",
+        "removed_at": "TEXT",
     },
     "raw_messages": {
         "processed": "INTEGER NOT NULL DEFAULT 0",
@@ -151,15 +152,21 @@ def add_source(conn: sqlite3.Connection, platform: str, url: str) -> sqlite3.Row
 
 
 def list_sources(conn: sqlite3.Connection) -> list[sqlite3.Row]:
-    return conn.execute("SELECT * FROM source_chats ORDER BY id").fetchall()
+    return conn.execute("SELECT * FROM source_chats WHERE removed_at IS NULL ORDER BY id").fetchall()
 
 
 def get_source(conn: sqlite3.Connection, source_id: int) -> sqlite3.Row | None:
-    return conn.execute("SELECT * FROM source_chats WHERE id = ?", (source_id,)).fetchone()
+    return conn.execute("SELECT * FROM source_chats WHERE id = ? AND removed_at IS NULL", (source_id,)).fetchone()
 
 
 def set_source_enabled(conn: sqlite3.Connection, source_id: int, enabled: bool) -> None:
-    conn.execute("UPDATE source_chats SET enabled = ? WHERE id = ?", (int(enabled), source_id))
+    conn.execute("UPDATE source_chats SET enabled = ? WHERE id = ? AND removed_at IS NULL", (int(enabled), source_id))
+
+
+def remove_unavailable_source(conn: sqlite3.Connection, source_id: int, reason: str) -> None:
+    """Убирает подтверждённо недоступный чат из обходов и меню, сохраняя историю."""
+    conn.execute("""UPDATE source_chats SET enabled=0, removed_at=COALESCE(removed_at,?),
+                    fetch_error=?, fetch_retry_at=NULL WHERE id=?""", (now(), reason, source_id))
 
 
 def delete_source(conn: sqlite3.Connection, source_id: int) -> None:
@@ -177,11 +184,10 @@ def mark_checked(conn: sqlite3.Connection, source_id: int) -> None:
     conn.execute("UPDATE source_chats SET last_checked_at = ? WHERE id = ?", (now(), source_id))
 
 
-def update_cursor(conn: sqlite3.Connection, source_id: int, last_message_id: str) -> None:
-    conn.execute(
-        "UPDATE source_chats SET last_message_id = ?, last_checked_at = ? WHERE id = ?",
-        (last_message_id, now(), source_id),
-    )
+def update_cursor(conn: sqlite3.Connection, source_id: int, last_message_id: str, *, checked: bool = True) -> None:
+    conn.execute("UPDATE source_chats SET last_message_id = ? WHERE id = ?", (last_message_id, source_id))
+    if checked:
+        mark_checked(conn, source_id)
 
 
 def save_tg_peer(conn: sqlite3.Connection, source_id: int, peer_type: str, peer_id: int, access_hash: int | None) -> None:

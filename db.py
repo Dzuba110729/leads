@@ -205,6 +205,11 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def is_lock_error(exc: sqlite3.OperationalError) -> bool:
+    code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+    return code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
 def connect(db_path: str | None = None) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path or CONFIG.db_path, timeout=30)
     conn.row_factory = sqlite3.Row

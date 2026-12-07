@@ -1,6 +1,7 @@
 """VK loading failures must not become successful polls or bypass challenge pauses."""
 import asyncio
 import json
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -44,6 +45,50 @@ def test_shared_catcher_pause_overrides_old_green_sales_status(health, monkeypat
         assert saved["pause_until"] == until.isoformat()
     text = agent_menu._vk_sales_line({"vk_sales": vk.STATUS, "vk_sales_enabled": True})
     assert "на паузе" in text and "✅" not in text
+
+
+def test_locked_health_write_does_not_stop_poller_or_clear_pause(health, monkeypatch, caplog):
+    monkeypatch.setattr(CONFIG, "vk_sales_enabled", True)
+    with db.session() as conn:
+        until = vk_browser.start_pause(conn)
+    owner = sqlite3.connect(CONFIG.db_path)
+    owner.execute("BEGIN IMMEDIATE")
+    connect = db.connect
+
+    def connect_without_wait(path=None):
+        conn = connect(path)
+        conn.execute("PRAGMA busy_timeout=0")
+        return conn
+
+    async def no_sleep(*args):
+        pass
+
+    async def unexpected_poll(hooks):
+        pytest.fail("VK poll ran during the shared challenge pause")
+
+    class Tick:
+        async def wait(self):
+            if not owner.in_transaction:
+                raise asyncio.CancelledError
+            owner.rollback()
+
+        def clear(self):
+            pass
+
+    monkeypatch.setattr(db, "connect", connect_without_wait)
+    monkeypatch.setattr(vk.asyncio, "sleep", no_sleep)
+    monkeypatch.setattr(vk, "_wake_event", Tick)
+    monkeypatch.setattr(vk, "poll_once", unexpected_poll)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(vk.run_forever(None))
+        assert "SQLite занята" in caplog.text
+        with db.session() as conn:
+            assert vk_browser.pause_until(conn) == until
+            saved = json.loads(db.get_meta(conn, "vk_sales_health"))
+            assert saved["phase"] == "paused"
+    finally:
+        owner.close()
 
 
 @pytest.mark.parametrize("url,blocked", [(vk.IM_URL, False),

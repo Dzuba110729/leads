@@ -111,13 +111,14 @@ def test_slow_source_does_not_stop_remaining_sources(queue, monkeypatch):
     async def fetch(source, client=None):
         visited.append(source["id"])
         if source["id"] == slow:
-            raise SourceFetchTimeout("synthetic source timeout")
+            raise SourceFetchTimeout("synthetic source timeout", fetched=12)
         return 0
     monkeypatch.setattr(service, "_tg_client", client)
     monkeypatch.setattr(service, "_fetch", fetch)
     result = asyncio.run(service.run_platform("tg", analyze=False))
     assert visited == [slow, healthy]
     assert result[0].error and result[1].error is None
+    assert result[0].fetched == 12
     assert all(r.skipped != service.NO_CONNECTION for r in result)
     visited.clear()
     asyncio.run(service.run_platform("tg", analyze=False))

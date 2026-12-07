@@ -23,6 +23,7 @@ STATUS_ACTIVE = "Активен"
 STATUS_NO_LEADS = "Без лидов"
 STATUS_IDLE = "Простаивает"
 STATUS_OFF = "Отключён"
+STATUS_REMOVED = "Удалён из обходов"
 STATUS_NO_DIALOGS = "Без диалогов за период"
 
 
@@ -58,6 +59,7 @@ class ChatStat:
     last_dialog: date | None = None
     last_lead: date | None = None
     status: str = STATUS_ACTIVE
+    removed: bool = False
 
 
 @dataclass
@@ -204,6 +206,8 @@ def _dialogs(conn: sqlite3.Connection) -> list[dict]:
 
 
 def _chat_status(c: ChatStat, until: date) -> str:
+    if c.removed:
+        return STATUS_REMOVED
     if not c.enabled:
         return STATUS_OFF
     if c.started == 0:
@@ -233,7 +237,7 @@ def compute(conn: sqlite3.Connection, since: date | None, until: date, platform:
         cid: ChatStat(chat_id=cid, platform=m["platform"],
                       title=(m["title"] or "").strip() or m["url"], url=m["url"],
                       enabled=bool(m["enabled"]), connected=to_msk_date(m["added_at"]),
-                      first_dialog=first_dialog.get(cid))
+                      first_dialog=first_dialog.get(cid), removed=bool(m["removed_at"]))
         for cid, m in chats_meta.items() if not platform or m["platform"] == platform
     }
     active: dict[int, set[date]] = {cid: set() for cid in stats}

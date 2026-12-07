@@ -42,6 +42,17 @@ def test_reports_include_all_sources_with_zero_dialogs_and_disabled(source_db):
         assert sum(c.status == analytics.STATUS_NO_DIALOGS for c in report.chats) == 3
 
 
+def test_removed_source_stays_in_history_but_not_in_connected_inventory(source_db):
+    with db.session() as conn:
+        sid = catcher_db.list_sources(conn)[0]["id"]
+        catcher_db.remove_unavailable_source(conn, sid, "confirmed inaccessible")
+        report = analytics.compute(conn, None, date(2026, 12, 2))
+        assert len(catcher_db.list_sources(conn)) == 3
+    assert len(report.chats) == 4
+    assert report.totals["tg"].enabled_chats == 1
+    assert next(c for c in report.chats if c.chat_id == sid).status == analytics.STATUS_REMOVED
+
+
 def test_two_views_share_inventory_and_snapshot_is_read_only(source_db, monkeypatch):
     def no_live_migration(conn):
         assert conn.execute("PRAGMA database_list").fetchone()[2] == ""
