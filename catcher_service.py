@@ -499,6 +499,11 @@ async def run_platform(platform: str, source_ids: list[int] | None = None, *, an
                         if vk_fetched_any:
                             await asyncio.sleep(random.uniform(
                                 CONFIG.vk_crawl_pause_min, max(CONFIG.vk_crawl_pause_min, CONFIG.vk_crawl_pause_max)))
+                        # Поллер лички мог получить проверку уже после начала обхода.
+                        vk_stop = _vk_sales_halt()
+                        if vk_stop:
+                            result.skipped = vk_stop
+                            continue
                         vk_fetched_any = True
                     if network_lost:
                         result.skipped = NO_CONNECTION

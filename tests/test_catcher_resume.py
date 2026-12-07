@@ -302,6 +302,30 @@ def test_vk_pause_stops_fetch_but_not_saved_analysis(queue, transport, monkeypat
         assert vk_browser.pause_until(conn) == until
 
 
+def test_vk_pause_started_between_sources_stops_running_crawl(queue, monkeypatch):
+    import vk_browser
+
+    first = queue("vk")
+    with db.session() as conn:
+        second = cd.add_source(conn, "vk", "https://vk.com/example_second")["id"]
+    visited = []
+
+    async def fetch(source, client):
+        visited.append(source["id"])
+        return 0
+
+    async def wait_between_sources(*args):
+        with db.session() as conn:
+            vk_browser.start_pause(conn)
+
+    monkeypatch.setattr(service, "_fetch", fetch)
+    monkeypatch.setattr(service.asyncio, "sleep", wait_between_sources)
+    results = asyncio.run(service.run_platform("vk", [first, second], analyze=False))
+    assert visited == [first]
+    assert results[0].skipped is None
+    assert "VK на паузе" in results[1].skipped
+
+
 def test_cancel_kills_model_and_releases_owner_only_after_cleanup(queue, transport):
     sid = queue(count=2)
     transport.update(mode="cancel", block_after=1, started=threading.Event())
